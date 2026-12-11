@@ -9,11 +9,11 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    fs::OpenOptions,
+    fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
     time::Duration,
 };
 
@@ -29,8 +29,21 @@ use crate::{
 /// The background daemon's combined stdout and stderr log.
 const LOG_FILE: &str = "daemon.log";
 
+/// Maximum size of the active `daemon.log` before copy-truncate rolls it into
+/// `daemon.log.1`.
+///
+/// Ten mebibytes holds tens of thousands of log lines for post-mortem diagnosis
+/// while capping total disk use across `daemon.log` and its single backup
+/// (`daemon.log.1`) to roughly 20 MiB.
+const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
+
 /// Private handoff from the background launcher to the `daemon run` child.
 const READY_FILE_ENV: &str = "SYNCH_INTERNAL_READY_FILE";
+
+/// Private handoff carrying `<data-dir>/daemon.log` from `daemon start` to its
+/// background `daemon run` child so tracing writes trigger copy-truncate
+/// rotation while stdout/stderr remain inherited append handles.
+const DAEMON_LOG_ENV: &str = "SYNCH_INTERNAL_DAEMON_LOG";
 
 /// How long `daemon start` waits for the child's control socket before giving
 /// up on it.
@@ -61,10 +74,13 @@ pub async fn start(data_dir: &Path, args: impl IntoIterator<Item = OsString>) ->
     // a preflight and is dropped immediately before the spawn.
     let lifecycle = crate::control::transport::LifecycleLock::acquire(data_dir)
         .context("another daemon or CAS migration owns this data directory")?;
-    drop(lifecycle);
 
     let args = run_args(args)?;
     let log_path = data_dir.join(LOG_FILE);
+    // Rotate any oversized log (including a multi-gigabyte pre-upgrade file)
+    // while holding the lifecycle preflight lock so a running daemon's active
+    // log is never touched by a failing launcher.
+    let _ = copy_truncate_log(&log_path, MAX_LOG_BYTES);
     let mut log = OpenOptions::new()
         .create(true)
         .append(true)
@@ -78,6 +94,7 @@ pub async fn start(data_dir: &Path, args: impl IntoIterator<Item = OsString>) ->
     log.flush()?;
     let log_start = log.stream_position()?;
     let stderr = log.try_clone()?;
+    drop(lifecycle);
 
     // The socket identifies a data directory, not a process. This marker ties
     // the later status round-trip to this exact child, so two simultaneous
@@ -88,6 +105,7 @@ pub async fn start(data_dir: &Path, args: impl IntoIterator<Item = OsString>) ->
     command
         .args(args)
         .env(READY_FILE_ENV, ready.path())
+        .env(DAEMON_LOG_ENV, &log_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(stderr));
@@ -263,11 +281,104 @@ fn run_args(args: impl IntoIterator<Item = OsString>) -> Result<Vec<OsString>> {
 
 /// Reads a bounded tail so a failed background launch still reports the
 /// daemon's actual startup error without loading an old, potentially large log.
+/// Returns the stderr post-write rotation hook when this process was launched
+/// by `synch daemon start`.
+///
+/// Returns `None` for foreground `synch daemon run` invocations so their logs
+/// stay unrotated on stderr.
+pub fn background_log_hook() -> Option<impl Fn(u64) + Send + Sync + 'static> {
+    let path = PathBuf::from(std::env::var_os(DAEMON_LOG_ENV)?);
+    Some(make_log_rotation_hook(path, MAX_LOG_BYTES))
+}
+
+fn make_log_rotation_hook(path: PathBuf, max_bytes: u64) -> impl Fn(u64) + Send + Sync + 'static {
+    let initial = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    let bytes = AtomicU64::new(initial);
+    move |written: u64| {
+        if max_bytes == 0 {
+            return;
+        }
+        let total = bytes
+            .fetch_add(written, Ordering::Relaxed)
+            .saturating_add(written);
+        if total < max_bytes {
+            return;
+        }
+        let _ = copy_truncate_log(&path, max_bytes);
+        let current = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        // If truncation failed (for example, an external lock without write
+        // sharing on Windows), back off for another `max_bytes` instead of
+        // retrying on every log event.
+        bytes.store(
+            if current < max_bytes { current } else { 0 },
+            Ordering::Relaxed,
+        );
+    }
+}
+
+fn backup_log_path(path: &Path) -> PathBuf {
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".1");
+    PathBuf::from(backup)
+}
+
+/// Copies `path` into `daemon.log.1` and truncates `path` in place once it
+/// reaches `max_bytes`.
+///
+/// Truncating in place keeps inherited `O_APPEND` / `FILE_APPEND_DATA` stdout
+/// and stderr handles writing from offset 0 without renaming an active file on
+/// Windows. When an existing file exceeds `2 * max_bytes` (such as a pre-upgrade
+/// multi-gigabyte log), only the trailing `max_bytes` are copied into `.1`. If
+/// copying fails (for example, disk full), `path` is still truncated so space is
+/// reclaimed.
+fn copy_truncate_log(path: &Path, max_bytes: u64) -> std::io::Result<()> {
+    if max_bytes == 0 {
+        return Ok(());
+    }
+    let len = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if len < max_bytes {
+        return Ok(());
+    }
+    let backup_path = backup_log_path(path);
+    let copy_result = (|| -> std::io::Result<()> {
+        let mut src = File::open(path)?;
+        let skip = if len > max_bytes.saturating_mul(2) {
+            len - max_bytes
+        } else {
+            0
+        };
+        if skip > 0 {
+            src.seek(SeekFrom::Start(skip))?;
+        }
+        let mut dst = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&backup_path)?;
+        std::io::copy(&mut src.take(len - skip), &mut dst)?;
+        dst.flush()
+    })();
+    if copy_result.is_err() {
+        let _ = std::fs::remove_file(&backup_path);
+    }
+    OpenOptions::new().write(true).truncate(true).open(path)?;
+    Ok(())
+}
+
 fn log_tail(path: &Path, current_start: u64) -> std::io::Result<String> {
     const TAIL: u64 = 16 * 1024;
     let mut file = std::fs::File::open(path)?;
     let len = file.metadata()?.len();
-    file.seek(SeekFrom::Start(current_start.max(len.saturating_sub(TAIL))))?;
+    let start = if len < current_start {
+        0
+    } else {
+        current_start
+    };
+    file.seek(SeekFrom::Start(start.max(len.saturating_sub(TAIL))))?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok(String::from_utf8_lossy(&bytes).into_owned())
@@ -1054,5 +1165,111 @@ mod startup_tests {
         let _ = stop.send(());
         serving.await.unwrap().unwrap();
         node.shutdown().await.unwrap();
+    }
+}
+
+#[cfg(test)]
+mod log_rotation_tests {
+    use super::*;
+
+    #[test]
+    fn copy_truncate_keeps_open_append_handle_writing_from_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE);
+        let backup = backup_log_path(&path);
+        let max_bytes = 64;
+
+        let mut inherited = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let first = "line-1: first batch of log output exceeding sixty-four bytes total\n";
+        assert!(first.len() as u64 >= max_bytes);
+        inherited.write_all(first.as_bytes()).unwrap();
+        inherited.flush().unwrap();
+
+        // Rotate while `inherited` stays open, mirroring a background child's
+        // redirected stdout/stderr handles across Linux, macOS, and Windows.
+        copy_truncate_log(&path, max_bytes).unwrap();
+
+        let second = "line-2: after rotation\n";
+        inherited.write_all(second.as_bytes()).unwrap();
+        inherited.flush().unwrap();
+        drop(inherited);
+
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), first);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), second);
+        assert!(!dir.path().join("daemon.log.2").exists());
+    }
+
+    #[test]
+    fn copy_truncate_reclaims_preexisting_oversized_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE);
+        let backup = backup_log_path(&path);
+        let max_bytes = 128;
+
+        let mut old_bytes = vec![b'A'; 512];
+        old_bytes.extend_from_slice(&vec![b'Z'; max_bytes as usize]);
+        std::fs::write(&path, &old_bytes).unwrap();
+
+        copy_truncate_log(&path, max_bytes).unwrap();
+
+        assert_eq!(
+            std::fs::read(&backup).unwrap(),
+            vec![b'Z'; max_bytes as usize]
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn copy_truncate_still_truncates_when_backup_copy_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE);
+        let backup = backup_log_path(&path);
+        let max_bytes = 64;
+
+        // Blocking `.1` with a directory forces the backup copy to fail,
+        // simulating an ENOSPC failure on a full disk.
+        std::fs::create_dir(&backup).unwrap();
+        std::fs::write(&path, vec![b'X'; 512]).unwrap();
+
+        copy_truncate_log(&path, max_bytes).unwrap();
+
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn rotation_hook_triggers_at_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE);
+        let backup = backup_log_path(&path);
+        let max_bytes = 64;
+
+        let mut log = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap();
+        let hook = make_log_rotation_hook(path.clone(), max_bytes);
+
+        let chunk = "event line with enough bytes to cross sixty-four bytes on second write\n";
+        log.write_all(chunk.as_bytes()).unwrap();
+        log.flush().unwrap();
+        hook(chunk.len() as u64);
+
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), chunk);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn log_tail_reads_from_start_after_rotation_shrinks_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(LOG_FILE);
+        std::fs::write(&path, "new startup failure\n").unwrap();
+
+        let tail = log_tail(&path, 50_000).unwrap();
+        assert_eq!(tail, "new startup failure\n");
     }
 }
