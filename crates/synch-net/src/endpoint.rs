@@ -7,7 +7,6 @@ use iroh::{
     address_lookup::{PkarrPublisher, PkarrResolver},
     endpoint::{presets, Connection, RelayMode},
     protocol::Router,
-    tls::CaTlsConfig,
     Endpoint, EndpointAddr, RelayUrl, TransportAddr,
 };
 use iroh_base::SecretKey;
@@ -380,7 +379,7 @@ impl Net {
         };
         let mut builder = Endpoint::builder(presets::N0)
             .secret_key(secret)
-            .ca_tls_config(CaTlsConfig::system());
+            .ca_tls_config(crate::tls::iroh_ca_tls_config());
         if options.server_network {
             static DNS: std::sync::OnceLock<iroh::dns::DnsResolver> = std::sync::OnceLock::new();
             let mut reports = iroh::NetReportConfig::default();

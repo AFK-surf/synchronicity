@@ -4,7 +4,10 @@
 //! the failure as an exit status.
 
 use clap::Parser;
-use synch_cli::{cli::Cli, commands};
+use synch_cli::{
+    cli::{Cli, Command, DaemonCommand},
+    commands, daemon,
+};
 
 /// The stack the whole program runs on.
 ///
@@ -44,7 +47,18 @@ fn run() -> anyhow::Result<()> {
 async fn main_thread() -> anyhow::Result<()> {
     let args = Cli::parse();
     let default = if args.verbose { "debug" } else { "warn" };
-    synch_net::process::init(default);
+    let log_hook = matches!(
+        args.command,
+        Command::Daemon {
+            command: DaemonCommand::Run
+        }
+    )
+    .then(daemon::background_log_hook)
+    .flatten();
+    match log_hook {
+        Some(hook) => synch_net::process::init_with_stderr_hook(default, hook),
+        None => synch_net::process::init(default),
+    }
 
     if let Err(e) = commands::run(args).await {
         if synch_net::process::reader_hung_up(e.as_ref()) {
