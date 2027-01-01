@@ -443,7 +443,12 @@ fn serve_replica(cfg: Config) -> Result(Nil, String) {
   // cookie the primary minted verifies here.
   let http =
     wisp_mist.handler(handler, cfg.session_secret)
-    |> edge.handler(edge.Surface(browse, dns_pool, cfg.session_secret))
+    |> edge.handler(edge.Surface(
+      browse,
+      dns_pool,
+      option.None,
+      cfg.session_secret,
+    ))
     |> mist.new
     |> mist.bind(cfg.http_listen.address)
     |> mist.port(cfg.http_listen.port)
@@ -531,7 +536,8 @@ fn serve_primary(cfg: Config) -> Result(Nil, String) {
   let browse = browse_surface(cfg, agents_name, writers_name)
   let auth =
     auth_api.AuthContext(
-      reads.Reads(api_pool),
+      reads.Reads(dns_pool),
+      api_pool,
       cfg.entry_url,
       mail,
       option.map(cfg.google, fn(pair) { google.provider(pair.0, pair.1) }),
@@ -554,7 +560,12 @@ fn serve_primary(cfg: Config) -> Result(Nil, String) {
   let handler = fn(req) { router.handle(req, ctx) }
   let http =
     wisp_mist.handler(handler, cfg.session_secret)
-    |> edge.handler(edge.Surface(browse, api_pool, cfg.session_secret))
+    |> edge.handler(edge.Surface(
+      browse,
+      dns_pool,
+      option.Some(api_pool),
+      cfg.session_secret,
+    ))
     |> mist.new
     |> mist.bind(cfg.http_listen.address)
     |> mist.port(cfg.http_listen.port)
@@ -576,7 +587,7 @@ fn serve_primary(cfg: Config) -> Result(Nil, String) {
       cfg.db_path,
       sqlite.ReadOnly,
       db.read_pragmas,
-      4,
+      replica_pool_size,
     ))
     |> sup.add(server_udp.supervised(
       udp_name,
@@ -653,14 +664,17 @@ fn serve_external(
   }
   io.println("mailer: " <> mailer.describe(mail))
   let api_name = process.new_name("cp_api_pool")
+  let read_name = process.new_name("cp_read_pool")
   let sync_name = process.new_name("cp_provider_sync")
   let agents_name = process.new_name("cp_agents")
   let writers_name = process.new_name("cp_writers")
   let api_pool = pool.handle(api_name, db.primary_pragmas)
+  let read_pool = pool.handle(read_name, db.read_pragmas)
   let browse = browse_surface(cfg, agents_name, writers_name)
   let auth =
     auth_api.AuthContext(
-      reads.Reads(api_pool),
+      reads.Reads(read_pool),
+      api_pool,
       cfg.entry_url,
       mail,
       option.map(cfg.google, fn(pair) { google.provider(pair.0, pair.1) }),
@@ -680,13 +694,18 @@ fn serve_external(
       "",
       "",
       router.Writable(auth),
-      router.ExternalZone(api_pool),
+      router.ExternalZone(read_pool),
       browse,
     )
   let handler = fn(req) { router.handle(req, ctx) }
   let http =
     wisp_mist.handler(handler, cfg.session_secret)
-    |> edge.handler(edge.Surface(browse, api_pool, cfg.session_secret))
+    |> edge.handler(edge.Surface(
+      browse,
+      read_pool,
+      option.Some(api_pool),
+      cfg.session_secret,
+    ))
     |> mist.new
     |> mist.bind(cfg.http_listen.address)
     |> mist.port(cfg.http_listen.port)
@@ -699,6 +718,13 @@ fn serve_external(
       sqlite.ReadWrite,
       db.primary_pragmas,
       4,
+    ))
+    |> sup.add(pool.supervised(
+      read_name,
+      cfg.db_path,
+      sqlite.ReadOnly,
+      db.read_pragmas,
+      replica_pool_size,
     ))
     |> sup.add(agent.supervised(agents_name))
     |> sup.add(cloud_writer.supervised(writers_name))

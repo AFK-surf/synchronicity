@@ -22,12 +22,18 @@ import api/socket_gateway
 import gleam/http.{Delete, Get, Put}
 import gleam/http/request.{type Request as HttpRequest}
 import gleam/http/response.{type Response as HttpResponse}
+import gleam/option.{type Option}
 import mist
 import store/pool.{type Pool}
 
 /// What the two below-wisp routes need.
 pub type Surface {
-  Surface(browse: Browse, db: Pool, session_secret: String)
+  Surface(
+    browse: Browse,
+    db: Pool,
+    writes: Option(Pool),
+    session_secret: String,
+  )
 }
 
 /// Wraps a wisp-derived handler with the routes wisp cannot serve.
@@ -42,6 +48,7 @@ pub fn handler(
           req,
           surface.browse,
           surface.db,
+          surface.writes,
           slug,
           network,
           False,
@@ -51,6 +58,7 @@ pub fn handler(
           req,
           surface.browse,
           surface.db,
+          surface.writes,
           slug,
           network,
           True,
@@ -70,6 +78,7 @@ pub fn handler(
           req,
           surface.browse,
           surface.db,
+          surface.writes,
           surface.session_secret,
           slug,
           network,
@@ -81,6 +90,7 @@ pub fn handler(
           req,
           surface.browse,
           surface.db,
+          surface.writes,
           surface.session_secret,
           slug,
           network,
@@ -95,6 +105,7 @@ pub fn handler(
             browse_api.writers(surface.browse),
             browse_api.registry(surface.browse),
             surface.db,
+            surface.writes,
             surface.browse.write_attach_url,
           ),
         )

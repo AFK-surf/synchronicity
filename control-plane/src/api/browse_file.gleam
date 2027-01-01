@@ -37,7 +37,7 @@ import gleam/http/response.{type Response as HttpResponse}
 import gleam/int
 import gleam/json
 import gleam/list
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import gleam/uri
@@ -59,6 +59,7 @@ pub fn handle(
   req: HttpRequest(mist.Connection),
   browse: Browse,
   db: Pool,
+  writes: Option(Pool),
   secret: String,
   slug: String,
   network: String,
@@ -70,7 +71,7 @@ pub fn handle(
   let from = param(params, "from")
   let origin = param(params, "origin")
 
-  use who <- require_principal(req, db, secret)
+  use who <- require_principal(req, db, writes, secret)
   // The concurrency slot is claimed against the credential, not the person
   // behind it: a key gets its own budget rather than spending the budget of
   // whoever minted it.
@@ -198,6 +199,7 @@ pub fn write(
   req: HttpRequest(mist.Connection),
   browse: Browse,
   db: Pool,
+  writes: Option(Pool),
   secret: String,
   slug: String,
   network: String,
@@ -209,7 +211,7 @@ pub fn write(
   let from = param(params, "from")
   let origin = param(params, "origin")
 
-  use who <- require_principal(req, db, secret)
+  use who <- require_principal(req, db, writes, secret)
   let holder = principal.actor(who)
   use #(_org_id, network_id, _enabled, hosted) <- require_network(
     db,
@@ -705,6 +707,7 @@ fn record(download: Download) -> Nil {
 fn require_principal(
   req: HttpRequest(mist.Connection),
   db: Pool,
+  writes: Option(Pool),
   secret: String,
   next: fn(Principal) -> HttpResponse(mist.ResponseData),
 ) -> HttpResponse(mist.ResponseData) {
@@ -712,17 +715,20 @@ fn require_principal(
     middleware.Bearer(token) ->
       case
         pool.with_connection(db, fn(conn) {
-          api_key.authenticate(conn, token, now_unix())
+          api_key.authenticate_read(conn, token, now_unix())
         })
       {
-        Ok(Ok(who)) -> next(who)
+        Ok(Ok(#(who, touch))) -> {
+          middleware.touch_advisory(writes, touch)
+          next(who)
+        }
         Ok(Error(Nil)) -> refused(401, middleware.bad_key_message)
         Error(_) -> refused(500, "database unavailable")
       }
     // Terminal, exactly as above the wisp line: a header naming a credential
     // this service cannot read is refused, not downgraded to the cookie.
     middleware.Foreign -> refused(401, middleware.foreign_credential_message)
-    middleware.Absent -> require_session(req, db, secret, next)
+    middleware.Absent -> require_session(req, db, writes, secret, next)
   }
 }
 
@@ -730,14 +736,15 @@ fn require_principal(
 ///
 /// The same signed value wisp writes and the same secret it signs with, so a
 /// cookie minted by the ordinary sign-in works unchanged; the database is then
-/// what says whether the session is live, exactly as `middleware.check_session`
+/// what says whether the session is live, exactly as `middleware.check_principal_read`
 /// does. A read needs no CSRF token; a write on a cookie needs the same
-/// double submit `middleware.check_session` demands above the wisp line —
+/// double submit `middleware.check_principal_read` demands above the wisp line —
 /// the rule is shared, the function cannot be, since it speaks wisp's
 /// request and this route sits below it.
 fn require_session(
   req: HttpRequest(mist.Connection),
   db: Pool,
+  writes: Option(Pool),
   secret: String,
   next: fn(Principal) -> HttpResponse(mist.ResponseData),
 ) -> HttpResponse(mist.ResponseData) {
@@ -753,17 +760,21 @@ fn require_session(
     Ok(token) ->
       case
         pool.with_connection(db, fn(conn) {
-          session.get(conn, token, now_unix())
+          session.get_read(conn, token, now_unix())
         })
       {
-        Ok(Ok(live)) ->
+        Ok(Ok(#(live, touch))) ->
           case req.method {
-            Get | Head | Options ->
+            Get | Head | Options -> {
+              middleware.touch_advisory(writes, touch)
               next(Principal(live.user_id, Cookie(live.csrf)))
+            }
             _ ->
               case request.get_header(req, "x-csrf") {
-                Ok(header) if header == live.csrf ->
+                Ok(header) if header == live.csrf -> {
+                  middleware.touch_advisory(writes, touch)
                   next(Principal(live.user_id, Cookie(live.csrf)))
+                }
                 _ -> refused(403, "csrf: missing or wrong x-csrf header")
               }
           }

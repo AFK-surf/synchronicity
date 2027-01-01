@@ -18,36 +18,66 @@ import exception
 import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
 import gleam/list
+import gleam/option.{type Option, Some}
 import gleam/otp/actor
 import gleam/otp/supervision
 import gleam/result
 import store/migrate
 import store/sqlite.{type Connection}
 
+@external(erlang, "cp_sys_ffi", "unique_id")
+fn unique_id() -> Int
+
+@external(erlang, "cp_sys_ffi", "send_named")
+fn send_named(pid: Pid, name: process.Name(Msg), msg: Msg) -> Nil
+
 /// A stable handle: the dispatcher is addressed by registered name, so
 /// the handle keeps working across supervisor restarts of the pool.
 pub opaque type Pool {
-  Pool(subject: Subject(Msg), pragmas: String)
+  Pool(name: process.Name(Msg), subject: Subject(Msg), pragmas: String)
 }
 
 pub opaque type Msg {
-  Checkout(caller: Pid, reply: Subject(Result(Connection, sqlite.Error)))
+  Checkout(
+    borrower: Pid,
+    receiver: Pid,
+    reply: Subject(Result(Connection, sqlite.Error)),
+    req_id: Int,
+  )
+  TryCheckout(
+    caller: Pid,
+    reply: Subject(Result(Connection, sqlite.Error)),
+    req_id: Int,
+  )
+  CancelCheckout(req_id: Int)
   /// Both carry the connection rather than the borrower: one process may
   /// hold more than one lease at a time (a request that resolves a session
   /// on one connection and does its work on another), so returning a
   /// connection must retire that connection's lease and no other.
   Checkin(conn: Connection)
+  CheckinSync(conn: Connection, ack: Subject(Nil))
   Discard(conn: Connection)
   BorrowerDown(process.Down)
   PortExit(process.ExitMessage)
 }
 
 type Lease {
-  Lease(pid: Pid, monitor: process.Monitor, conn: Connection)
+  Lease(
+    pid: Pid,
+    monitor: process.Monitor,
+    conn: Connection,
+    req_id: Option(Int),
+  )
 }
 
-type Waiter =
-  #(Pid, Subject(Result(Connection, sqlite.Error)))
+type Waiter {
+  Waiter(
+    borrower: Pid,
+    receiver: Pid,
+    reply: Subject(Result(Connection, sqlite.Error)),
+    req_id: Int,
+  )
+}
 
 type State {
   State(
@@ -79,7 +109,7 @@ pub fn supervised(
 
 /// The stable client handle for a (possibly not yet started) named pool.
 pub fn handle(name: process.Name(Msg), pragmas: String) -> Pool {
-  Pool(process.named_subject(name), pragmas)
+  Pool(name, process.named_subject(name), pragmas)
 }
 
 /// Starts an unsupervised pool (tests, one-shot tools).
@@ -142,54 +172,252 @@ pub fn with_connection(
   pool: Pool,
   work: fn(Connection) -> a,
 ) -> Result(a, sqlite.Error) {
-  use conn <- result.try(acquire(pool, 3))
-  use <- exception.defer(fn() { release(pool, conn) })
+  with_connection_timeout(pool, 10_000, work)
+}
+
+@internal
+pub fn with_connection_timeout(
+  pool: Pool,
+  timeout_ms: Int,
+  work: fn(Connection) -> a,
+) -> Result(a, sqlite.Error) {
+  use #(conn, owner) <- result.try(acquire_with_timeout(pool, 3, timeout_ms))
+  use <- exception.defer(fn() { release_to(owner, pool.name, conn) })
   Ok(work(conn))
 }
 
-fn acquire(pool: Pool, attempts: Int) -> Result(Connection, sqlite.Error) {
+type WorkerOutcome(a) {
+  WorkerDone(Result(a, sqlite.Error))
+  WorkerDown(process.Down)
+}
+
+type TryReply {
+  CheckoutResult(Result(Connection, sqlite.Error))
+  PoolDown(process.Down)
+  CallerDown(process.Down)
+}
+
+/// Like `with_connection`, but returns immediately if all workers are busy
+/// instead of queueing, sets `PRAGMA busy_timeout = 0` before running `work`,
+/// and runs in an isolated short-lived worker bound to the current dispatcher
+/// generation so timeouts or pool restarts never panic, pollute the caller's
+/// mailbox, or leak leases/port links.
+pub fn try_with_connection(
+  pool: Pool,
+  work: fn(Connection) -> a,
+) -> Result(a, sqlite.Error) {
+  case process.subject_owner(pool.subject) {
+    Error(Nil) -> Error(sqlite.ConnectionClosed)
+    Ok(owner) -> {
+      let req_id = unique_id()
+      let done = process.new_subject()
+      let worker =
+        process.spawn_unlinked(fn() {
+          let outcome = try_run_in_worker(pool, owner, req_id, work)
+          process.send(done, outcome)
+        })
+      let worker_mon = process.monitor(worker)
+      use <- exception.defer(fn() { process.demonitor_process(worker_mon) })
+      let selector =
+        process.new_selector()
+        |> process.select_map(done, WorkerDone)
+        |> process.select_specific_monitor(worker_mon, WorkerDown)
+      case process.selector_receive(selector, within: 250) {
+        Ok(WorkerDone(result)) -> result
+        Ok(WorkerDown(_)) ->
+          case process.receive(done, 0) {
+            Ok(result) -> result
+            Error(Nil) -> {
+              send_named(owner, pool.name, CancelCheckout(req_id))
+              Error(sqlite.ConnectionClosed)
+            }
+          }
+        Error(Nil) -> {
+          process.kill(worker)
+          let down_selector =
+            process.new_selector()
+            |> process.select_specific_monitor(worker_mon, fn(_) { Nil })
+          let _ = process.selector_receive(down_selector, within: 5000)
+          let _ = process.receive(done, 0)
+          send_named(owner, pool.name, CancelCheckout(req_id))
+          Error(sqlite.RpcTimeout)
+        }
+      }
+    }
+  }
+}
+
+fn try_run_in_worker(
+  pool: Pool,
+  owner: Pid,
+  req_id: Int,
+  work: fn(Connection) -> a,
+) -> Result(a, sqlite.Error) {
+  let self = process.self()
+  let reply = process.new_subject()
+  let owner_mon = process.monitor(owner)
+  use <- exception.defer(fn() { process.demonitor_process(owner_mon) })
+  send_named(owner, pool.name, TryCheckout(self, reply, req_id))
+  let selector =
+    process.new_selector()
+    |> process.select_map(reply, CheckoutResult)
+    |> process.select_specific_monitor(owner_mon, PoolDown)
+  use conn <- result.try(case process.selector_receive(selector, within: 250) {
+    Ok(CheckoutResult(res)) -> res
+    Ok(PoolDown(_)) | Ok(CallerDown(_)) -> Error(sqlite.ConnectionClosed)
+    Error(Nil) -> Error(sqlite.RpcTimeout)
+  })
+  sqlite.take(conn)
+  let fresh = prepare_connection(conn, pool.pragmas, True)
+  case fresh {
+    Ok(Nil) -> {
+      use <- exception.defer(fn() { release_sync_to(owner, pool.name, conn) })
+      Ok(work(conn))
+    }
+    Error(sqlite.ConnectionClosed) | Error(sqlite.RpcTimeout) -> {
+      sqlite.kill(conn)
+      send_named(owner, pool.name, Discard(conn))
+      Error(sqlite.ConnectionClosed)
+    }
+    Error(e) -> {
+      release_sync_to(owner, pool.name, conn)
+      Error(e)
+    }
+  }
+}
+
+fn prepare_connection(
+  conn: Connection,
+  pragmas: String,
+  zero_busy_timeout: Bool,
+) -> Result(Nil, sqlite.Error) {
+  use Nil <- result.try(sqlite.reset(conn))
+  use Nil <- result.try(sqlite.script(conn, pragmas))
+  use Nil <- result.try(case zero_busy_timeout {
+    False -> Ok(Nil)
+    True ->
+      sqlite.exec(conn, "PRAGMA busy_timeout = 0", [])
+      |> result.replace(Nil)
+  })
+  use version <- result.try(migrate.current_version(conn))
+  let build = migrate.build_version()
+  case version > build {
+    True ->
+      Error(sqlite.Sqlite(
+        0,
+        "database schema v"
+          <> int.to_string(version)
+          <> " is newer than this build's v"
+          <> int.to_string(build)
+          <> " — refusing",
+      ))
+    False -> Ok(Nil)
+  }
+}
+
+fn acquire_with_timeout(
+  pool: Pool,
+  attempts: Int,
+  timeout_ms: Int,
+) -> Result(#(Connection, Pid), sqlite.Error) {
   case attempts {
     0 -> Error(sqlite.ConnectionClosed)
     _ -> {
-      let self = process.self()
+      let caller = process.self()
+      use owner <- result.try(
+        process.subject_owner(pool.subject)
+        |> result.replace_error(sqlite.ConnectionClosed),
+      )
+      let req_id = unique_id()
+      let done = process.new_subject()
+      let proxy =
+        process.spawn_unlinked(fn() {
+          let reply = process.new_subject()
+          let owner_mon = process.monitor(owner)
+          let caller_mon = process.monitor(caller)
+          use <- exception.defer(fn() {
+            process.demonitor_process(owner_mon)
+            process.demonitor_process(caller_mon)
+          })
+          send_named(
+            owner,
+            pool.name,
+            Checkout(caller, process.self(), reply, req_id),
+          )
+          let selector =
+            process.new_selector()
+            |> process.select_map(reply, CheckoutResult)
+            |> process.select_specific_monitor(owner_mon, PoolDown)
+            |> process.select_specific_monitor(caller_mon, CallerDown)
+          let outcome = case process.selector_receive_forever(selector) {
+            CheckoutResult(Ok(conn)) -> {
+              sqlite.take(conn)
+              case sqlite.give(conn, caller) {
+                Ok(Nil) -> Ok(conn)
+                Error(Nil) -> {
+                  sqlite.kill(conn)
+                  send_named(owner, pool.name, Discard(conn))
+                  Error(sqlite.ConnectionClosed)
+                }
+              }
+            }
+            CheckoutResult(Error(e)) -> Error(e)
+            PoolDown(_) | CallerDown(_) -> Error(sqlite.ConnectionClosed)
+          }
+          process.send(done, outcome)
+        })
+      let proxy_mon = process.monitor(proxy)
+      use <- exception.defer(fn() { process.demonitor_process(proxy_mon) })
+      let selector =
+        process.new_selector()
+        |> process.select_map(done, WorkerDone)
+        |> process.select_specific_monitor(proxy_mon, WorkerDown)
       use conn <- result.try(
-        process.call(pool.subject, waiting: 10_000, sending: Checkout(self, _)),
+        case process.selector_receive(selector, within: timeout_ms) {
+          Ok(WorkerDone(res)) -> res
+          Ok(WorkerDown(_)) ->
+            case process.receive(done, 0) {
+              Ok(res) -> res
+              Error(Nil) -> {
+                send_named(owner, pool.name, CancelCheckout(req_id))
+                Error(sqlite.ConnectionClosed)
+              }
+            }
+          Error(Nil) -> {
+            process.kill(proxy)
+            let down_selector =
+              process.new_selector()
+              |> process.select_specific_monitor(proxy_mon, fn(_) { Nil })
+            let _ = process.selector_receive(down_selector, within: 5000)
+            case process.receive(done, 0) {
+              Ok(Ok(conn)) -> {
+                sqlite.take(conn)
+                sqlite.kill(conn)
+              }
+              _ -> Nil
+            }
+            send_named(owner, pool.name, CancelCheckout(req_id))
+            Error(sqlite.RpcTimeout)
+          }
+        },
       )
       sqlite.take(conn)
       // The checkout contract: pristine state, current file — and never a
       // file from a newer build (replicas may have one swapped in by
       // external tooling before their binary is upgraded; refuse, never
       // probe).
-      let fresh = {
-        use Nil <- result.try(sqlite.reset(conn))
-        use Nil <- result.try(sqlite.script(conn, pool.pragmas))
-        use version <- result.try(migrate.current_version(conn))
-        let build = migrate.build_version()
-        case version > build {
-          True ->
-            Error(sqlite.Sqlite(
-              0,
-              "database schema v"
-                <> int.to_string(version)
-                <> " is newer than this build's v"
-                <> int.to_string(build)
-                <> " — refusing",
-            ))
-          False -> Ok(Nil)
-        }
-      }
-      case fresh {
-        Ok(Nil) -> Ok(conn)
+      case prepare_connection(conn, pool.pragmas, False) {
+        Ok(Nil) -> Ok(#(conn, owner))
         Error(sqlite.ConnectionClosed) | Error(sqlite.RpcTimeout) -> {
           // Dead worker in the pool: kill, report, try again.
           sqlite.kill(conn)
-          process.send(pool.subject, Discard(conn))
-          acquire(pool, attempts - 1)
+          send_named(owner, pool.name, Discard(conn))
+          acquire_with_timeout(pool, attempts - 1, timeout_ms)
         }
         Error(e) -> {
           // The worker is alive but the database refused (e.g. replica
           // file mid-replacement): hand it back and surface the error.
-          release(pool, conn)
+          release_to(owner, pool.name, conn)
           Error(e)
         }
       }
@@ -197,38 +425,90 @@ fn acquire(pool: Pool, attempts: Int) -> Result(Connection, sqlite.Error) {
   }
 }
 
-fn release(pool: Pool, conn: Connection) -> Nil {
+fn release_to(owner: Pid, name: process.Name(Msg), conn: Connection) -> Nil {
   // A borrower that panicked mid-transaction returns a connection still
   // holding the write lock; left idle, it would wedge every other writer
   // until this worker's next checkout reset. Drop any open transaction
   // now — a no-op error on a clean connection, deliberate on a dirty one.
   let _ = sqlite.exec(conn, "ROLLBACK", [])
-  // Owner is resolved through the registered name so a checkin lands in
-  // the restarted dispatcher, not a dead pid.
-  let returned = case process.subject_owner(pool.subject) {
-    Ok(owner) -> sqlite.give(conn, owner)
-    Error(Nil) -> Error(Nil)
-  }
-  case returned {
-    Ok(Nil) -> process.send(pool.subject, Checkin(conn))
+  case sqlite.give(conn, owner) {
+    Ok(Nil) -> send_named(owner, name, Checkin(conn))
     Error(Nil) -> {
       // Dispatcher gone (mid-restart) or worker dead: this connection is
-      // an orphan of the old generation — discard it.
+      // an orphan of the old generation — discard it without touching any
+      // newly restarted pool under the same name.
       sqlite.kill(conn)
-      process.send(pool.subject, Discard(conn))
+      send_named(owner, name, Discard(conn))
+    }
+  }
+}
+
+fn release_sync_to(
+  owner: Pid,
+  name: process.Name(Msg),
+  conn: Connection,
+) -> Nil {
+  let _ = sqlite.exec(conn, "ROLLBACK", [])
+  case sqlite.give(conn, owner) {
+    Ok(Nil) -> {
+      let ack = process.new_subject()
+      let monitor = process.monitor(owner)
+      use <- exception.defer(fn() { process.demonitor_process(monitor) })
+      send_named(owner, name, CheckinSync(conn, ack))
+      let selector =
+        process.new_selector()
+        |> process.select_map(ack, fn(_) { Nil })
+        |> process.select_specific_monitor(monitor, fn(_) { Nil })
+      let _ = process.selector_receive(selector, within: 1000)
+      Nil
+    }
+    Error(Nil) -> {
+      sqlite.kill(conn)
+      send_named(owner, name, Discard(conn))
     }
   }
 }
 
 fn handle_msg(state: State, msg: Msg) -> actor.Next(State, Msg) {
   case msg {
-    Checkout(caller, reply) -> actor.continue(lend(state, caller, reply))
+    Checkout(borrower, receiver, reply, req_id) ->
+      actor.continue(lend(state, borrower, receiver, reply, Blocking(req_id)))
+    TryCheckout(caller, reply, req_id) ->
+      actor.continue(lend(state, caller, caller, reply, NonBlocking(req_id)))
+    CancelCheckout(req_id) -> {
+      let waiters = list.filter(state.waiters, fn(w) { w.req_id != req_id })
+      let #(gone, kept) =
+        list.partition(state.leases, fn(l) { l.req_id == Some(req_id) })
+      list.each(gone, fn(l) {
+        process.demonitor_process(l.monitor)
+        sqlite.kill(l.conn)
+      })
+      let state = State(..state, leases: kept, waiters: waiters)
+      case gone {
+        [] -> actor.continue(state)
+        _ -> actor.continue(refill_waiters(state))
+      }
+    }
     Checkin(conn) -> {
       sqlite.take(conn)
       let state = drop_lease(state, conn)
       actor.continue(place(state, conn))
     }
-    Discard(conn) -> actor.continue(drop_lease(state, conn))
+    CheckinSync(conn, ack) -> {
+      sqlite.take(conn)
+      let state = drop_lease(state, conn)
+      let state = place(state, conn)
+      process.send(ack, Nil)
+      actor.continue(state)
+    }
+    Discard(conn) -> {
+      let before = list.length(state.leases)
+      let state = drop_lease(state, conn)
+      case list.length(state.leases) < before {
+        True -> actor.continue(refill_waiters(state))
+        False -> actor.continue(state)
+      }
+    }
     BorrowerDown(process.ProcessDown(monitor: monitor, pid: pid, ..)) -> {
       // The borrower died holding a connection: its worker is unreachable
       // (ports deliver to the dead owner) and may hold the write lock —
@@ -240,9 +520,12 @@ fn handle_msg(state: State, msg: Msg) -> actor.Next(State, Msg) {
         State(
           ..state,
           leases: kept,
-          waiters: list.filter(state.waiters, fn(w) { w.0 != pid }),
+          waiters: list.filter(state.waiters, fn(w) { w.borrower != pid }),
         )
-      actor.continue(state)
+      case gone {
+        [] -> actor.continue(state)
+        _ -> actor.continue(refill_waiters(state))
+      }
     }
     BorrowerDown(_) -> actor.continue(state)
     PortExit(exit_message) ->
@@ -258,43 +541,62 @@ fn handle_msg(state: State, msg: Msg) -> actor.Next(State, Msg) {
   }
 }
 
-/// Hands an idle (or freshly opened) connection to `caller`, culling dead
-/// ports along the way; queues the caller when at capacity.
+type CheckoutMode {
+  Blocking(req_id: Int)
+  NonBlocking(req_id: Int)
+}
+
+fn lease_req_id(mode: CheckoutMode) -> Option(Int) {
+  case mode {
+    Blocking(req_id) | NonBlocking(req_id) -> Some(req_id)
+  }
+}
+
+/// Hands an idle (or freshly opened) connection to `receiver` on behalf of
+/// `borrower`, culling dead ports along the way; queues the waiter when at
+/// capacity.
 fn lend(
   state: State,
-  caller: Pid,
+  borrower: Pid,
+  receiver: Pid,
   reply: Subject(Result(Connection, sqlite.Error)),
+  mode: CheckoutMode,
 ) -> State {
-  lend_with_replacement(state, caller, reply, True)
+  lend_with_replacement(state, borrower, receiver, reply, True, mode)
 }
 
 fn lend_with_replacement(
   state: State,
-  caller: Pid,
+  borrower: Pid,
+  receiver: Pid,
   reply: Subject(Result(Connection, sqlite.Error)),
   can_open: Bool,
+  mode: CheckoutMode,
 ) -> State {
-  // port_connect fails for a dead caller as well as a dead port. Recheck
-  // on every retry: the caller can die during the ownership transfer.
-  case process.is_alive(caller) {
+  // port_connect fails for a dead receiver as well as a dead port. Recheck
+  // on every retry: either borrower or receiver can die during transfer.
+  case process.is_alive(borrower) && process.is_alive(receiver) {
     False -> state
-    True -> lend_to_alive_caller(state, caller, reply, can_open)
+    True ->
+      lend_to_alive_caller(state, borrower, receiver, reply, can_open, mode)
   }
 }
 
 fn lend_to_alive_caller(
   state: State,
-  caller: Pid,
+  borrower: Pid,
+  receiver: Pid,
   reply: Subject(Result(Connection, sqlite.Error)),
   can_open: Bool,
+  mode: CheckoutMode,
 ) -> State {
   case state.idle {
     [conn, ..rest] ->
-      case sqlite.give(conn, caller) {
+      case sqlite.give(conn, receiver) {
         Ok(Nil) -> {
           process.send(reply, Ok(conn))
           State(..state, idle: rest, leases: [
-            Lease(caller, process.monitor(caller), conn),
+            Lease(borrower, process.monitor(borrower), conn, lease_req_id(mode)),
             ..state.leases
           ])
         }
@@ -302,9 +604,11 @@ fn lend_to_alive_caller(
           sqlite.kill(conn)
           lend_with_replacement(
             State(..state, idle: rest),
-            caller,
+            borrower,
+            receiver,
             reply,
             can_open,
+            mode,
           )
         }
       }
@@ -316,9 +620,11 @@ fn lend_to_alive_caller(
             Ok(conn) ->
               lend_with_replacement(
                 State(..state, idle: [conn]),
-                caller,
+                borrower,
+                receiver,
                 reply,
                 False,
+                mode,
               )
             Error(error) -> {
               process.send(reply, Error(error))
@@ -329,9 +635,33 @@ fn lend_to_alive_caller(
           process.send(reply, Error(sqlite.ConnectionClosed))
           state
         }
-        False, _ -> State(..state, waiters: [#(caller, reply), ..state.waiters])
+        False, _ ->
+          case mode {
+            Blocking(req_id) ->
+              State(..state, waiters: [
+                Waiter(borrower, receiver, reply, req_id),
+                ..state.waiters
+              ])
+            NonBlocking(_) -> {
+              process.send(reply, Error(sqlite.Sqlite(5, "pool busy")))
+              state
+            }
+          }
       }
     }
+  }
+}
+
+/// Wakes queued waiters when active lease capacity opens up without a
+/// returning idle connection (after CancelCheckout, Discard, or BorrowerDown).
+fn refill_waiters(state: State) -> State {
+  case list.length(state.leases) < state.size, list.reverse(state.waiters) {
+    True, [Waiter(borrower, receiver, reply, req_id), ..rest] -> {
+      let next = State(..state, waiters: list.reverse(rest))
+      let next = lend(next, borrower, receiver, reply, Blocking(req_id))
+      refill_waiters(next)
+    }
+    _, _ -> state
   }
 }
 
@@ -339,18 +669,22 @@ fn lend_to_alive_caller(
 /// one is queued, else to the idle list.
 fn place(state: State, conn: Connection) -> State {
   case list.reverse(state.waiters) {
-    [#(pid, reply), ..rest] -> {
+    [Waiter(borrower, receiver, reply, req_id), ..rest] -> {
       let state = State(..state, waiters: list.reverse(rest))
-      case sqlite.give(conn, pid) {
-        Ok(Nil) -> {
-          process.send(reply, Ok(conn))
-          State(..state, leases: [
-            Lease(pid, process.monitor(pid), conn),
-            ..state.leases
-          ])
-        }
-        // Waiter died while queued: try the next one.
-        Error(Nil) -> place(state, conn)
+      case process.is_alive(borrower) && process.is_alive(receiver) {
+        False -> place(state, conn)
+        True ->
+          case sqlite.give(conn, receiver) {
+            Ok(Nil) -> {
+              process.send(reply, Ok(conn))
+              State(..state, leases: [
+                Lease(borrower, process.monitor(borrower), conn, Some(req_id)),
+                ..state.leases
+              ])
+            }
+            // Receiver died while queued: try the next one.
+            Error(Nil) -> place(state, conn)
+          }
       }
     }
     [] -> State(..state, idle: [conn, ..state.idle])

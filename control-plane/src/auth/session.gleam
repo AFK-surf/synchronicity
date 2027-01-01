@@ -3,6 +3,7 @@
 //// stores its SHA-256. CSRF is a per-session secret the SPA echoes in a
 //// header on every mutation.
 
+import gleam/option.{type Option, None, Some}
 import store/sqlite.{type Connection, Blob, Int as VInt, Text}
 import util/id
 
@@ -51,25 +52,41 @@ pub fn create(
 /// a session used only against replicas expires 30 days after its last
 /// contact with the primary rather than after its last use.
 pub fn get(conn: Connection, token: String, now: Int) -> Result(Session, Nil) {
+  case get_read(conn, token, now) {
+    Ok(#(live, Some(touch))) -> {
+      touch(conn)
+      Ok(live)
+    }
+    Ok(#(live, None)) -> Ok(live)
+    Error(Nil) -> Error(Nil)
+  }
+}
+
+pub fn get_read(
+  conn: Connection,
+  token: String,
+  now: Int,
+) -> Result(#(Session, Option(fn(Connection) -> Nil)), Nil) {
   let sql =
     "SELECT user_id, csrf_token, last_seen_at FROM sessions
      WHERE token_hash = ? AND expires_at > ?"
   case sqlite.query(conn, sql, [Blob(hash(token)), VInt(now)]) {
     Ok([[Text(user_id), Text(csrf), VInt(last_seen)]]) -> {
-      case now - last_seen > 3600 {
-        True -> {
-          let _ =
-            sqlite.exec(
-              conn,
-              "UPDATE sessions SET last_seen_at = ?, expires_at = ?
-               WHERE token_hash = ?",
-              [VInt(now), VInt(now + ttl_seconds), Blob(hash(token))],
-            )
-          Nil
-        }
-        False -> Nil
+      let touch = case now - last_seen > 3600 {
+        True ->
+          Some(fn(wconn) {
+            let _ =
+              sqlite.exec(
+                wconn,
+                "UPDATE sessions SET last_seen_at = ?, expires_at = ?
+                 WHERE token_hash = ?",
+                [VInt(now), VInt(now + ttl_seconds), Blob(hash(token))],
+              )
+            Nil
+          })
+        False -> None
       }
-      Ok(Session(user_id, csrf))
+      Ok(#(Session(user_id, csrf), touch))
     }
     _ -> Error(Nil)
   }

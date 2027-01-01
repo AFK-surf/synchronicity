@@ -128,6 +128,24 @@ pub fn authenticate(
   token: String,
   now: Int,
 ) -> Result(Principal, Nil) {
+  case authenticate_read(conn, token, now) {
+    Ok(#(who, Some(touch))) -> {
+      touch(conn)
+      Ok(who)
+    }
+    Ok(#(who, None)) -> Ok(who)
+    Error(Nil) -> Error(Nil)
+  }
+}
+
+/// Read-only lookup counterpart to `authenticate`: returns an optional
+/// deferred `last_used_at` stamp so callers authenticating on a read-only
+/// pool can apply the advisory update on a write pool without blocking reads.
+pub fn authenticate_read(
+  conn: Connection,
+  token: String,
+  now: Int,
+) -> Result(#(Principal, Option(fn(Connection) -> Nil)), Nil) {
   case string.starts_with(token, token_prefix) {
     False -> Error(Nil)
     True -> {
@@ -148,17 +166,18 @@ pub fn authenticate(
             VInt(last_used),
           ],
         ]) -> {
-          case now - last_used > use_stamp_interval {
-            True -> {
-              let _ =
-                sqlite.exec(
-                  conn,
-                  "UPDATE api_keys SET last_used_at = ? WHERE token_hash = ?",
-                  [VInt(now), Blob(hash)],
-                )
-              Nil
-            }
-            False -> Nil
+          let touch = case now - last_used > use_stamp_interval {
+            True ->
+              Some(fn(wconn) {
+                let _ =
+                  sqlite.exec(
+                    wconn,
+                    "UPDATE api_keys SET last_used_at = ? WHERE token_hash = ?",
+                    [VInt(now), Blob(hash)],
+                  )
+                Nil
+              })
+            False -> None
           }
           // The schema's CHECK is what makes this exhaustive: `join` without
           // a network, or a network without `join`, is a row that cannot be
@@ -167,10 +186,14 @@ pub fn authenticate(
           case role, network_id {
             "join", "" -> Error(Nil)
             "join", network ->
-              Ok(Principal(created_by, JoinKey(key_id, org_id, network)))
+              Ok(#(
+                Principal(created_by, JoinKey(key_id, org_id, network)),
+                touch,
+              ))
             "managed_data", "" ->
-              Ok(Principal(created_by, ManagedData(key_id, org_id)))
-            _, _ -> Ok(Principal(created_by, ApiKey(key_id, org_id, role)))
+              Ok(#(Principal(created_by, ManagedData(key_id, org_id)), touch))
+            _, _ ->
+              Ok(#(Principal(created_by, ApiKey(key_id, org_id, role)), touch))
           }
         }
         _ -> Error(Nil)

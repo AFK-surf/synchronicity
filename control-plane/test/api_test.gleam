@@ -3,6 +3,7 @@ import api/auth_api
 import api/browse_api
 import api/cloud_writer
 import api/edge
+import api/middleware
 import api/reads
 import api/router
 import api/skill
@@ -33,6 +34,7 @@ import mist
 import simplifile
 import store/db
 import store/migrate
+import store/pool
 import store/sqlite
 import util/id
 import wisp
@@ -77,7 +79,8 @@ fn harness_sized(pool_size: Int) -> Harness {
   let assert Ok(apex) = dns_name.parse("sync.test.")
   let auth =
     auth_api.AuthContext(
-      reads.Reads(api_pool),
+      reads.Reads(dns_pool),
+      api_pool,
       "http://cp.test",
       mailer.LogOnly,
       None,
@@ -4743,32 +4746,39 @@ pub fn socket_gateway_bearer_scope_and_revocation_test() {
   let h = harness()
   org_with_network(h, "acme", "prod")
   org_with_network(h, "other", "prod")
-  let pool = case h.ctx.api {
-    router.Writable(a) -> a.reads.pool
-    router.ReadOnly(r, _) -> r.pool
+  let #(pool, writes) = case h.ctx.api {
+    router.Writable(a) -> #(a.reads.pool, Some(a.writes))
+    router.ReadOnly(r, _) -> #(r.pool, None)
   }
   let token = mint(h, "acme", "gateway", "managed_data")
   let headers = [#("authorization", "Bearer " <> token)]
   let assert Error(#(401, _)) =
-    socket_gateway.authorize([], pool, "acme", "prod")
+    socket_gateway.authorize([], pool, writes, "acme", "prod")
   let assert Error(#(401, _)) =
     socket_gateway.authorize(
       [#("cookie", "session=" <> h.token)],
       pool,
+      writes,
       "acme",
       "prod",
     )
   let assert Error(#(404, _)) =
-    socket_gateway.authorize(headers, pool, "acme", "prod")
+    socket_gateway.authorize(headers, pool, writes, "acme", "prod")
   assert host_network(h, "acme", "prod", True) == 200
-  let assert Ok(_) = socket_gateway.authorize(headers, pool, "acme", "prod")
+  let assert Ok(_) =
+    socket_gateway.authorize(headers, pool, writes, "acme", "prod")
+  // Primary edge route stamps last_used_at via the advisory write path.
+  let keys_json =
+    simulate.read_body(call(h, authed(h, Get, "/api/orgs/acme/api-keys")))
+  assert !string.contains(keys_json, "\"last_used_at\":0")
   let assert Error(#(404, _)) =
-    socket_gateway.authorize(headers, pool, "other", "prod")
+    socket_gateway.authorize(headers, pool, writes, "other", "prod")
   let join = mint_join(h, "acme", "prod", "gateway-join")
   let assert Error(_) =
     socket_gateway.authorize(
       [#("authorization", "Bearer " <> join)],
       pool,
+      writes,
       "acme",
       "prod",
     )
@@ -4781,7 +4791,7 @@ pub fn socket_gateway_bearer_scope_and_revocation_test() {
     )
   sqlite.close(conn)
   let assert Error(#(401, _)) =
-    socket_gateway.authorize(headers, pool, "acme", "prod")
+    socket_gateway.authorize(headers, pool, writes, "acme", "prod")
 }
 
 /// Local-only server fixture for e2e/socket-gateway.py. The managed actor echoes
@@ -4791,14 +4801,15 @@ pub fn gateway_fixture() {
   org_with_network(h, "acme", "prod")
   assert host_network(h, "acme", "prod", True) == 200
   let token = mint(h, "acme", "gateway-fixture", "managed_data")
-  let pool = case h.ctx.api {
-    router.Writable(a) -> a.reads.pool
-    router.ReadOnly(r, _) -> r.pool
+  let #(pool, writes) = case h.ctx.api {
+    router.Writable(a) -> #(a.reads.pool, Some(a.writes))
+    router.ReadOnly(r, _) -> #(r.pool, None)
   }
   let assert Ok(network_id) =
     socket_gateway.authorize(
       [#("authorization", "Bearer " <> token)],
       pool,
+      writes,
       "acme",
       "prod",
     )
@@ -4831,7 +4842,7 @@ pub fn gateway_fixture() {
   let assert Ok(_) =
     handler
     |> wisp_mist.handler("test-secret")
-    |> edge.handler(edge.Surface(h.ctx.browse, pool, "test-secret"))
+    |> edge.handler(edge.Surface(h.ctx.browse, pool, writes, "test-secret"))
     |> mist.new
     |> mist.bind("127.0.0.1")
     |> mist.port(port)
@@ -4909,4 +4920,132 @@ fn echo_gateway(
     }
     _ -> echo_gateway(inbox, streams, next_id)
   }
+}
+
+@external(erlang, "cp_sys_ffi", "monotonic_ms")
+fn monotonic_ms() -> Int
+
+fn stale_session_and_fresh_key(h: Harness) -> String {
+  let r_org =
+    call_json(
+      h,
+      Post,
+      "/api/orgs",
+      json.object([
+        #("slug", json.string("acme")),
+        #("name", json.string("Acme")),
+      ]),
+    )
+  assert r_org.status == 200
+  let r_net =
+    call_json(
+      h,
+      Post,
+      "/api/orgs/acme/networks",
+      json.object([#("name", json.string("prod"))]),
+    )
+  assert r_net.status == 200
+  let token = mint(h, "acme", "reader-key", "member")
+  // Age the session so cookie reads also trigger advisory last_seen_at updates.
+  let assert router.Writable(auth) = h.ctx.api
+  let assert Ok(Ok(_)) =
+    pool.with_connection(auth.writes, fn(conn) {
+      sqlite.exec(conn, "UPDATE sessions SET last_seen_at = 0", [])
+    })
+  token
+}
+
+pub fn reads_succeed_while_write_pool_is_exhausted_and_holding_write_lock_test() {
+  // (a) Exhausted write pool (size 1): TryCheckout immediately returns pool busy.
+  let h1 = harness_sized(1)
+  let key1 = stale_session_and_fresh_key(h1)
+  let assert router.Writable(auth1) = h1.ctx.api
+  let locked1 = process.new_subject()
+  let done1 = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      let release = process.new_subject()
+      let _ =
+        pool.with_connection(auth1.writes, fn(conn) {
+          let assert Ok(_) = sqlite.exec(conn, "BEGIN IMMEDIATE", [])
+          process.send(locked1, release)
+          let assert Ok(Nil) = process.receive(release, 5000)
+          let assert Ok(_) = sqlite.exec(conn, "ROLLBACK", [])
+          Nil
+        })
+      process.send(done1, Nil)
+    })
+  let assert Ok(release1) = process.receive(locked1, 5000)
+
+  let health = call(h1, simulate.request(Get, "/healthz"))
+  assert health.status == 200
+  assert string.contains(simulate.read_body(health), "\"status\":\"ok\"")
+
+  // Stale session cookie (triggers touch = Some(...)) succeeds immediately.
+  let org_cookie = call(h1, authed(h1, Get, "/api/orgs/acme"))
+  assert org_cookie.status == 200
+  assert string.contains(simulate.read_body(org_cookie), "\"slug\":\"acme\"")
+
+  // Never-used API key (triggers touch = Some(...)) succeeds immediately.
+  let org_key = call(h1, keyed(key1, Get, "/api/orgs/acme"))
+  assert org_key.status == 200
+  assert string.contains(simulate.read_body(org_key), "\"slug\":\"acme\"")
+
+  let browse = call(h1, authed(h1, Get, "/api/orgs/acme/networks/prod/browse"))
+  assert browse.status == 200
+
+  process.send(release1, Nil)
+  let assert Ok(Nil) = process.receive(done1, 5000)
+
+  // (b) Partially busy write pool (size 2): worker 1 holds BEGIN IMMEDIATE,
+  //     worker 2 is idle. Advisory touch borrows worker 2 with busy_timeout=0,
+  //     hits SQLITE_BUSY immediately (< 1000ms instead of 5000ms), and normal
+  //     with_connection restores busy_timeout=5000 afterward.
+  let h2 = harness_sized(2)
+  let key2 = stale_session_and_fresh_key(h2)
+  let assert router.Writable(auth2) = h2.ctx.api
+  let locked2 = process.new_subject()
+  let done2 = process.new_subject()
+  let _ =
+    process.spawn(fn() {
+      let release = process.new_subject()
+      let _ =
+        pool.with_connection(auth2.writes, fn(conn) {
+          let assert Ok(_) = sqlite.exec(conn, "BEGIN IMMEDIATE", [])
+          process.send(locked2, release)
+          let assert Ok(Nil) = process.receive(release, 5000)
+          let assert Ok(_) = sqlite.exec(conn, "ROLLBACK", [])
+          Nil
+        })
+      process.send(done2, Nil)
+    })
+  let assert Ok(release2) = process.receive(locked2, 5000)
+
+  let t0 = monotonic_ms()
+  assert call(h2, keyed(key2, Get, "/api/orgs/acme")).status == 200
+  assert call(h2, authed(h2, Get, "/api/orgs/acme")).status == 200
+  let elapsed_ms = monotonic_ms() - t0
+  assert elapsed_ms < 1000
+
+  // While worker 1 still holds BEGIN IMMEDIATE, a normal with_connection must
+  // check out worker 2 (the exact worker just used with busy_timeout=0) and
+  // observe PRAGMA busy_timeout restored to 5000.
+  let assert Ok(Ok([[sqlite.Int(timeout)]])) =
+    pool.with_connection(auth2.writes, fn(conn) {
+      sqlite.query(conn, "PRAGMA busy_timeout", [])
+    })
+  assert timeout == 5000
+
+  process.send(release2, Nil)
+  let assert Ok(Nil) = process.receive(done2, 5000)
+
+  // (c) Stopped/unregistered write pool degrades cleanly without panicking.
+  let dead_pool =
+    pool.handle(
+      process.new_name("stopped_write_pool_" <> id.new()),
+      db.primary_pragmas,
+    )
+  let assert Error(sqlite.ConnectionClosed) =
+    pool.try_with_connection(dead_pool, fn(_) { Nil })
+  middleware.touch_advisory(Some(dead_pool), Some(fn(_) { Nil }))
 }

@@ -1,8 +1,9 @@
-//// The one write path for zone contents: bump the serial, rebuild and
-//// re-sign the whole zone, replace the presigned RRsets and NSEC chain —
-//// all inside one transaction with whatever product mutation triggered
-//// it. Indexed construction and bounded bulk inserts keep the write lock
-//// short as the fleet grows, without partial-invalidation logic.
+//// The one write path for zone contents: bump the serial, validate and
+//// build the full zone, and update `presigned_rrsets` inside the caller's
+//// transaction. Steady-state mutations (`publish_in_tx`) incrementally reuse
+//// unchanged, fresh, matching-key signatures and apply batched upserts and
+//// targeted deletes; boot, periodic resign, `adopt_serve`, and key rollover
+//// perform a full re-sign and table replacement.
 
 import dns/name.{type Name}
 import dns/rdata
@@ -10,6 +11,7 @@ import dnssec/keys.{type Csk}
 import dnssec/sign
 import gleam/bit_array
 import gleam/crypto
+import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
 import gleam/result
@@ -111,9 +113,7 @@ pub fn publish(
   now: Int,
   actor: String,
 ) -> Result(Int, PublishError) {
-  sqlite.transaction(conn, Db, fn() {
-    publish_in_tx(conn, csk, now, actor, Widening)
-  })
+  sqlite.transaction(conn, Db, fn() { emit(conn, csk, now, actor, True, False) })
 }
 
 /// Re-emits the zone unchanged because its signatures are aging out.
@@ -136,7 +136,9 @@ pub fn publish_resign(
   now: Int,
   actor: String,
 ) -> Result(Int, PublishError) {
-  sqlite.transaction(conn, Db, fn() { emit(conn, csk, now, actor, False) })
+  sqlite.transaction(conn, Db, fn() {
+    emit(conn, csk, now, actor, False, False)
+  })
 }
 
 /// The publish body, for callers that already opened the transaction.
@@ -148,20 +150,40 @@ pub fn publish_in_tx(
   actor: String,
   change: Change,
 ) -> Result(Int, PublishError) {
-  emit(conn, csk, now, actor, case change {
-    Widening -> True
-    Narrowing -> False
-  })
+  emit(
+    conn,
+    csk,
+    now,
+    actor,
+    case change {
+      Widening -> True
+      Narrowing -> False
+    },
+    True,
+  )
+}
+
+type ExistingRrset {
+  ExistingRrset(
+    ttl: Int,
+    rrset_wire: BitArray,
+    rrsig_wire: BitArray,
+    sig_expires_at: Int,
+    signed_at: Int,
+  )
 }
 
 /// The publish body proper. `gated` says whether the transparency gate
-/// applies to this emission.
+/// applies to this emission; `incremental` reuses unchanged, fresh,
+/// matching-key signatures in `presigned_rrsets` instead of re-signing and
+/// rewriting the entire zone table.
 fn emit(
   conn: Connection,
   csk: Csk,
   now: Int,
   actor: String,
   gated: Bool,
+  incremental: Bool,
 ) -> Result(Int, PublishError) {
   use _ <- result.try(exec(
     conn,
@@ -189,48 +211,88 @@ fn emit(
       })
   })
   use rrsets <- result.try(build.build(input) |> result.map_error(Build))
+  let sorted_rrsets = build.sort_rrsets(rrsets)
   let inception = now - meta.sig_inception_skew
   let expiration = now + meta.sig_validity
-  let signed =
-    sign_rrsets(
-      build.sort_rrsets(rrsets),
-      csk,
-      meta.key_tag,
-      meta.apex,
-      inception,
-      expiration,
-    )
 
-  use _ <- result.try(exec(conn, "DELETE FROM presigned_rrsets"))
-  use Nil <- result.try(
-    list.try_fold(insert_batches(signed), Nil, fn(_, batch) {
-      let placeholders =
-        batch
-        |> list.map(fn(_) { "(?, ?, ?, ?, ?, ?, ?, ?, ?)" })
-        |> string.join(", ")
-      let values =
-        list.flat_map(batch, fn(s) {
-          [
-            Text(name.to_string(s.owner)),
-            VInt(s.rtype),
-            VInt(s.ttl),
-            Blob(s.rrset_wire),
-            Blob(s.rrsig_wire),
-            VInt(expiration),
-            VInt(meta.soa_serial),
-            VInt(now),
-            Blob(name.sort_key(s.owner)),
-          ]
-        })
-      sqlite.exec(
-        conn,
-        "INSERT INTO presigned_rrsets VALUES " <> placeholders,
-        values,
-      )
-      |> result.map_error(Db)
-      |> result.replace(Nil)
-    }),
-  )
+  use Nil <- result.try(case incremental {
+    False ->
+      emit_full(conn, sorted_rrsets, csk, meta, inception, expiration, now)
+    True ->
+      case load_existing_rrsets(conn) {
+        // Fallback within the same transaction if a single huge row still
+        // exceeds csqlite's 64 MiB frame cap: full re-sign without bumping
+        // soa_serial a second time.
+        Error(Db(sqlite.Sqlite(18, _))) ->
+          emit_full(conn, sorted_rrsets, csk, meta, inception, expiration, now)
+        Error(e) -> Error(e)
+        Ok(existing) -> {
+          let refresh_horizon = now + meta.sig_refresh_before
+          let #(to_write_rev, stale) =
+            list.fold(sorted_rrsets, #([], existing), fn(acc, rrset) {
+              let #(to_write_rev, remaining) = acc
+              let key = #(name.to_string(rrset.owner), rrset.rtype)
+              let remaining = dict.delete(remaining, key)
+              let sorted = list.sort(rrset.rdatas, bit_array.compare)
+              let rrset_wire =
+                sorted
+                |> list.map(fn(rd) {
+                  rdata.rr(rrset.owner, rrset.rtype, rrset.ttl, rd)
+                })
+                |> bit_array.concat
+              let reusable = case dict.get(existing, key) {
+                Ok(prev) ->
+                  prev.ttl == rrset.ttl
+                  && prev.rrset_wire == rrset_wire
+                  && prev.signed_at <= now
+                  && prev.sig_expires_at > refresh_horizon
+                  && rrsig_key_tag_matches(
+                    prev.rrsig_wire,
+                    rrset.owner,
+                    meta.key_tag,
+                  )
+                Error(Nil) -> False
+              }
+              case reusable {
+                True -> #(to_write_rev, remaining)
+                False -> {
+                  let rrsig_wire =
+                    sign.sign_rrset(
+                      csk,
+                      meta.key_tag,
+                      meta.apex,
+                      rrset.owner,
+                      rrset.rtype,
+                      rrset.ttl,
+                      sorted,
+                      inception,
+                      expiration,
+                    )
+                  let signed =
+                    Signed(
+                      rrset.owner,
+                      rrset.rtype,
+                      rrset.ttl,
+                      rrset_wire,
+                      rrsig_wire,
+                    )
+                  #([signed, ..to_write_rev], remaining)
+                }
+              }
+            })
+          let to_write = list.reverse(to_write_rev)
+          use Nil <- result.try(write_signed_batches(
+            conn,
+            "INSERT OR REPLACE INTO presigned_rrsets VALUES ",
+            to_write,
+            expiration,
+            meta.soa_serial,
+            now,
+          ))
+          delete_stale_rrsets(conn, dict.keys(stale))
+        }
+      }
+  })
 
   use _ <- result.try(
     sqlite.exec(
@@ -244,7 +306,7 @@ fn emit(
           "{\"serial\":"
           <> int.to_string(meta.soa_serial)
           <> ",\"rrsets\":"
-          <> int.to_string(list.length(signed))
+          <> int.to_string(list.length(sorted_rrsets))
           <> "}",
         ),
       ],
@@ -252,6 +314,177 @@ fn emit(
     |> result.map_error(Db),
   )
   Ok(meta.soa_serial)
+}
+
+fn emit_full(
+  conn: Connection,
+  sorted_rrsets: List(Rrset),
+  csk: Csk,
+  meta: model.ZoneMeta,
+  inception: Int,
+  expiration: Int,
+  now: Int,
+) -> Result(Nil, PublishError) {
+  let signed =
+    sign_rrsets(
+      sorted_rrsets,
+      csk,
+      meta.key_tag,
+      meta.apex,
+      inception,
+      expiration,
+    )
+  use _ <- result.try(exec(conn, "DELETE FROM presigned_rrsets"))
+  write_signed_batches(
+    conn,
+    "INSERT INTO presigned_rrsets VALUES ",
+    signed,
+    expiration,
+    meta.soa_serial,
+    now,
+  )
+}
+
+const existing_page_size = 128
+
+fn load_existing_rrsets(
+  conn: Connection,
+) -> Result(Dict(#(String, Int), ExistingRrset), PublishError) {
+  load_existing_after(conn, dict.new(), Error(Nil))
+}
+
+fn load_existing_after(
+  conn: Connection,
+  acc: Dict(#(String, Int), ExistingRrset),
+  cursor: Result(#(String, Int), Nil),
+) -> Result(Dict(#(String, Int), ExistingRrset), PublishError) {
+  use rows <- result.try(
+    case cursor {
+      Error(Nil) ->
+        sqlite.query(
+          conn,
+          "SELECT name, rtype, ttl, rrset_wire, rrsig_wire, sig_expires_at,
+                  signed_at
+           FROM presigned_rrsets
+           ORDER BY name ASC, rtype ASC
+           LIMIT ?",
+          [VInt(existing_page_size)],
+        )
+      Ok(#(last_name, last_rtype)) ->
+        sqlite.query(
+          conn,
+          "SELECT name, rtype, ttl, rrset_wire, rrsig_wire, sig_expires_at,
+                  signed_at
+           FROM presigned_rrsets
+           WHERE (name > ?) OR (name = ? AND rtype > ?)
+           ORDER BY name ASC, rtype ASC
+           LIMIT ?",
+          [
+            Text(last_name),
+            Text(last_name),
+            VInt(last_rtype),
+            VInt(existing_page_size),
+          ],
+        )
+    }
+    |> result.map_error(Db),
+  )
+  let #(next_acc, count, last_key) =
+    list.fold(rows, #(acc, 0, Error(Nil)), fn(state, row) {
+      let #(d, n, last) = state
+      case row {
+        [
+          Text(owner),
+          VInt(rtype),
+          VInt(ttl),
+          Blob(rrset_wire),
+          Blob(rrsig_wire),
+          VInt(sig_expires_at),
+          VInt(signed_at),
+        ] -> #(
+          dict.insert(
+            d,
+            #(owner, rtype),
+            ExistingRrset(
+              ttl,
+              rrset_wire,
+              rrsig_wire,
+              sig_expires_at,
+              signed_at,
+            ),
+          ),
+          n + 1,
+          Ok(#(owner, rtype)),
+        )
+        _ -> #(d, n + 1, last)
+      }
+    })
+  case count >= existing_page_size, last_key {
+    True, Ok(next_cursor) ->
+      load_existing_after(conn, next_acc, Ok(next_cursor))
+    _, _ -> Ok(next_acc)
+  }
+}
+
+/// Checks the signer key tag inside an uncompressed RRSIG wire RR.
+/// Wire layout: owner_wire + 10-byte RR header + 16-byte RRSIG prefix
+/// (type_covered:2, alg:1, labels:1, orig_ttl:4, exp:4, inc:4) + key_tag:2.
+fn rrsig_key_tag_matches(
+  rrsig_wire: BitArray,
+  owner: Name,
+  key_tag: Int,
+) -> Bool {
+  let offset = bit_array.byte_size(name.encode(owner)) + 26
+  bit_array.slice(rrsig_wire, offset, 2) == Ok(<<key_tag:int-size(16)>>)
+}
+
+fn write_signed_batches(
+  conn: Connection,
+  insert_prefix: String,
+  signed: List(Signed),
+  expiration: Int,
+  soa_serial: Int,
+  now: Int,
+) -> Result(Nil, PublishError) {
+  list.try_fold(insert_batches(signed), Nil, fn(_, batch) {
+    let placeholders =
+      batch
+      |> list.map(fn(_) { "(?, ?, ?, ?, ?, ?, ?, ?, ?)" })
+      |> string.join(", ")
+    let values =
+      list.flat_map(batch, fn(s) {
+        [
+          Text(name.to_string(s.owner)),
+          VInt(s.rtype),
+          VInt(s.ttl),
+          Blob(s.rrset_wire),
+          Blob(s.rrsig_wire),
+          VInt(expiration),
+          VInt(soa_serial),
+          VInt(now),
+          Blob(name.sort_key(s.owner)),
+        ]
+      })
+    sqlite.exec(conn, insert_prefix <> placeholders, values)
+    |> result.map_error(Db)
+    |> result.replace(Nil)
+  })
+}
+
+fn delete_stale_rrsets(
+  conn: Connection,
+  keys: List(#(String, Int)),
+) -> Result(Nil, PublishError) {
+  list.try_fold(list.sized_chunk(keys, 64), Nil, fn(_, batch) {
+    let clauses =
+      batch
+      |> list.map(fn(_) { "(name = ? AND rtype = ?)" })
+      |> string.join(" OR ")
+    let params = list.flat_map(batch, fn(pair) { [Text(pair.0), VInt(pair.1)] })
+    sqlite.exec(conn, "DELETE FROM presigned_rrsets WHERE " <> clauses, params)
+    |> result.map_error(Db)
+    |> result.replace(Nil)
+  })
 }
 
 /// One SQLite port round trip per batch instead of per RRset. Stay below
@@ -504,7 +737,7 @@ pub fn adopt_serve(
     )
     // As at boot, signing existing membership allows DNSKEY/DS bootstrap.
     // Normal API writes retain their transparency gate.
-    emit(conn, csk, now, "system:dns-mode:adopt-serve", False)
+    emit(conn, csk, now, "system:dns-mode:adopt-serve", False, False)
     |> result.map_error(fn(e) { string.inspect(e) })
   })
 }
@@ -564,7 +797,7 @@ fn stage_incoming_in_tx(
       [Blob(incoming_public), VInt(tag)],
     ),
   )
-  emit(conn, csk, now, actor, False)
+  emit(conn, csk, now, actor, False, False)
 }
 
 /// Promotes the staged key: it becomes the signer, and the outgoing key
@@ -611,5 +844,5 @@ fn promote_incoming_in_tx(
       [Blob(csk.public), VInt(tag), Blob(<<>>)],
     ),
   )
-  emit(conn, csk, now, actor, True)
+  emit(conn, csk, now, actor, True, False)
 }
