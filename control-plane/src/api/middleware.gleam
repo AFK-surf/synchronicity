@@ -6,11 +6,13 @@ import auth/api_key
 import auth/dataplane_key
 import auth/principal.{type Principal, Cookie, Principal}
 
-import auth/session.{type Session}
+import auth/session
 import gleam/http.{Get, Head, Options}
 import gleam/json
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/string
+import store/pool
 import store/sqlite.{type Connection}
 import wisp.{type Request, type Response}
 
@@ -31,40 +33,19 @@ pub fn error_json(status: Int, code: String, message: String) -> Response {
   |> wisp.json_response(status)
 }
 
-/// Resolves the session cookie; mutating methods must echo the session's
-/// CSRF token in an `x-csrf` header (double submit).
-///
-/// Returns the refusal rather than taking a continuation, so a caller may
-/// hand the connection back before running the request's own work. That is
-/// what keeps a request from holding two pooled connections at once: with a
-/// pool of `size`, `size` concurrent requests would each hold one and queue
-/// for a second, and every one of them would sit there until
-/// `pool.acquire`'s call timeout killed it.
-pub fn check_session(
-  req: Request,
-  conn: Connection,
-) -> Result(Session, Response) {
-  case wisp.get_cookie(req, session.cookie_name, wisp.Signed) {
-    Error(Nil) -> Error(error_json(401, "unauthenticated", "sign in first"))
-    Ok(token) ->
-      case session.get(conn, token, now_unix()) {
-        Error(Nil) ->
-          Error(error_json(401, "unauthenticated", "session expired"))
-        Ok(live) ->
-          case req.method {
-            Get | Head | Options -> Ok(live)
-            _ ->
-              case list.key_find(req.headers, "x-csrf") {
-                Ok(header) if header == live.csrf -> Ok(live)
-                _ ->
-                  Error(error_json(
-                    403,
-                    "csrf",
-                    "missing or wrong x-csrf header",
-                  ))
-              }
-          }
-      }
+/// Applies an advisory credential timestamp update (`last_used_at` /
+/// `last_seen_at`) on the write pool without ever waiting on a busy pool,
+/// active SQLite write lock, or restarting pool actor.
+pub fn touch_advisory(
+  writes: Option(pool.Pool),
+  touch: Option(fn(Connection) -> Nil),
+) -> Nil {
+  case touch, writes {
+    Some(apply_touch), Some(write_pool) -> {
+      let _ = pool.try_with_connection(write_pool, apply_touch)
+      Nil
+    }
+    _, _ -> Nil
   }
 }
 
@@ -105,26 +86,60 @@ pub fn check_principal(
   req: Request,
   conn: Connection,
 ) -> Result(Principal, Response) {
+  case check_principal_read(req, conn) {
+    Ok(#(who, Some(touch))) -> {
+      touch(conn)
+      Ok(who)
+    }
+    Ok(#(who, None)) -> Ok(who)
+    Error(refusal) -> Error(refusal)
+  }
+}
+
+pub fn check_principal_read(
+  req: Request,
+  conn: Connection,
+) -> Result(#(Principal, Option(fn(Connection) -> Nil)), Response) {
   case presented(req.headers) {
     Bearer(token) ->
-      case api_key.authenticate(conn, token, now_unix()) {
-        Ok(who) -> Ok(who)
+      case api_key.authenticate_read(conn, token, now_unix()) {
+        Ok(res) -> Ok(res)
         // The two families are told apart by prefix before either touches the
         // database — `synchdp_` does not start with `synch_` — so this is not
         // a second lookup for a well-formed token of either kind. It costs one
         // extra round trip only for a token that is going to be refused, which
         // is the request we are least interested in making fast.
         Error(Nil) ->
-          case dataplane_key.authenticate(conn, token, now_unix()) {
-            Ok(who) -> Ok(who)
+          case dataplane_key.authenticate_read(conn, token, now_unix()) {
+            Ok(res) -> Ok(res)
             Error(Nil) -> Error(bad_key())
           }
       }
     Foreign -> Error(foreign_credential())
     Absent ->
-      case check_session(req, conn) {
-        Ok(live) -> Ok(Principal(live.user_id, Cookie(live.csrf)))
-        Error(refusal) -> Error(refusal)
+      case wisp.get_cookie(req, session.cookie_name, wisp.Signed) {
+        Error(Nil) -> Error(error_json(401, "unauthenticated", "sign in first"))
+        Ok(token) ->
+          case session.get_read(conn, token, now_unix()) {
+            Error(Nil) ->
+              Error(error_json(401, "unauthenticated", "session expired"))
+            Ok(#(live, touch)) ->
+              case req.method {
+                Get | Head | Options ->
+                  Ok(#(Principal(live.user_id, Cookie(live.csrf)), touch))
+                _ ->
+                  case list.key_find(req.headers, "x-csrf") {
+                    Ok(header) if header == live.csrf ->
+                      Ok(#(Principal(live.user_id, Cookie(live.csrf)), touch))
+                    _ ->
+                      Error(error_json(
+                        403,
+                        "csrf",
+                        "missing or wrong x-csrf header",
+                      ))
+                  }
+              }
+          }
       }
   }
 }

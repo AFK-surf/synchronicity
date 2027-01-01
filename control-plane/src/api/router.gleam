@@ -117,6 +117,13 @@ fn readable(api: Api) -> Reads {
   }
 }
 
+fn writable(api: Api) -> Option(pool.Pool) {
+  case api {
+    Writable(auth) -> Some(auth.writes)
+    ReadOnly(_, _) -> None
+  }
+}
+
 pub fn handle(req: Request, ctx: Context) -> Response {
   case wisp.path_segments(req) {
     ["dns-query"] ->
@@ -159,7 +166,7 @@ pub fn handle(req: Request, ctx: Context) -> Response {
       // Reads first, whichever surface this is: the two mount the same
       // handlers over the same tables, so a route that appears in both is
       // written once and cannot drift between them.
-      case read_routes(req, readable(ctx.api), ctx.browse) {
+      case read_routes(req, readable(ctx.api), writable(ctx.api), ctx.browse) {
         Some(response) -> response
         None ->
           case ctx.api {
@@ -259,11 +266,16 @@ fn auth_path(req: Request) -> String {
 /// `None` means "not one of mine", which is a different fact from a 404 —
 /// the caller decides whether the request falls through to the write table
 /// or to a refusal.
-fn read_routes(req: Request, reads: Reads, browse: Browse) -> Option(Response) {
+fn read_routes(
+  req: Request,
+  reads: Reads,
+  writes: Option(pool.Pool),
+  browse: Browse,
+) -> Option(Response) {
   case wisp.path_segments(req), req.method {
     ["api", "me"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         auth_api.me(reads, who)
       })
     // Anonymous by the same reasoning as /api/auth/methods: the invite page
@@ -274,40 +286,40 @@ fn read_routes(req: Request, reads: Reads, browse: Browse) -> Option(Response) {
 
     ["api", "orgs", slug], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         orgs_api.get_org(reads, who, slug)
       })
     ["api", "orgs", slug, "members"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         orgs_api.list_members(reads, who, slug)
       })
     ["api", "orgs", slug, "audit"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         orgs_api.audit_log(req, reads, who, slug)
       })
     ["api", "orgs", slug, "oidc"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         orgs_api.get_oidc(reads, who, slug)
       })
     // The listing is a read like any other, so a replica answers it. The
     // three mutations are not, and land in the write table below.
     ["api", "orgs", slug, "api-keys"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         api_keys_api.list_keys(reads, who, slug)
       })
 
     ["api", "orgs", slug, "networks"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         networks_api.list_networks(reads, who, slug)
       })
     ["api", "orgs", slug, "networks", net], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         networks_api.network_detail(reads, who, slug, net)
       })
 
@@ -317,44 +329,44 @@ fn read_routes(req: Request, reads: Reads, browse: Browse) -> Option(Response) {
     // replica with daemons attached answers all of it.
     ["api", "orgs", slug, "networks", net, "browse"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         browse_api.status(reads, browse, who, slug, net)
       })
     // Hosted mutations have no CP state and are available on replicas too.
     ["api", "orgs", slug, "networks", net, "delegations", key], Put ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         delegates_api.put(req, reads, browse, who, slug, net, key)
       })
     ["api", "orgs", slug, "networks", net, "delegations", key], Delete ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         delegates_api.delete(reads, browse, who, slug, net, key)
       })
     ["api", "orgs", slug, "networks", net, "delegations"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         browse_api.delegations(reads, browse, who, slug, net)
       })
     ["api", "orgs", slug, "networks", net, "replication"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         browse_api.replication(reads, browse, who, slug, net)
       })
     ["api", "orgs", slug, "networks", net, "browse", "ls"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         browse_api.ls(req, reads, browse, who, slug, net)
       })
     ["api", "orgs", slug, "networks", net, "browse", "stat"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         browse_api.stat(req, reads, browse, who, slug, net)
       })
 
     ["api", "orgs", slug, "devices"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         devices_api.list_devices(reads, who, slug)
       })
 
@@ -363,7 +375,7 @@ fn read_routes(req: Request, reads: Reads, browse: Browse) -> Option(Response) {
     // load-balanced away from the node that takes the writes.
     ["dp", "v1", "networks"], Get ->
       Some({
-        use who <- with_principal(req, reads)
+        use who <- with_principal(req, reads, writes)
         dataplane_api.desired_state(req, reads, who)
       })
 
@@ -386,113 +398,113 @@ fn write_routes(req: Request, auth: AuthContext, browse: Browse) -> Response {
     ["auth", "magic", "redeem"], Get -> auth_api.magic_redeem(req, auth)
     ["api", "logout"], Post -> auth_api.logout(req, auth)
     ["api", "orgs"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       orgs_api.create_org(req, auth, who)
     }
     ["api", "orgs", slug], Delete -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       orgs_api.delete_org(req, auth, who, slug)
     }
     ["api", "orgs", slug, "members", user], Patch -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       orgs_api.change_role(req, auth, who, slug, user)
     }
     ["api", "orgs", slug, "members", user], Delete -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       orgs_api.remove_member(auth, who, slug, user)
     }
     ["api", "orgs", slug, "transfer"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       orgs_api.transfer_ownership(req, auth, who, slug)
     }
     ["api", "orgs", slug, "invites"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       orgs_api.create_invite(req, auth, who, slug)
     }
     ["api", "invites", "accept"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       orgs_api.accept_invite(req, auth, who)
     }
     ["api", "orgs", slug, "oidc"], Put -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       orgs_api.put_oidc(req, auth, who, slug)
     }
     ["api", "orgs", slug, "oidc"], Delete -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       orgs_api.delete_oidc(auth, who, slug)
     }
 
     ["api", "orgs", slug, "api-keys"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       api_keys_api.create_key(req, auth, who, slug)
     }
     ["api", "orgs", slug, "api-keys", key], Patch -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       api_keys_api.update_key(req, auth, who, slug, key)
     }
     ["api", "orgs", slug, "api-keys", key], Delete -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       api_keys_api.delete_key(auth, who, slug, key)
     }
 
     ["api", "orgs", slug, "networks"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       networks_api.create_network(req, auth, who, slug)
     }
     ["api", "orgs", slug, "networks", net], Delete -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       networks_api.delete_network(req, auth, who, slug, net)
     }
     // A node joins a network: one call, and the only one a join key can
     // make. Everyone else reaches it too, at the Member floor the two
     // older routes below carry.
     ["api", "orgs", slug, "networks", net, "devices"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       networks_api.join_device(req, auth, who, slug, net)
     }
     ["api", "orgs", slug, "networks", net, "devices", dev], Put -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       networks_api.assign_device(auth, who, slug, net, dev)
     }
     ["api", "orgs", slug, "networks", net, "devices", dev], Delete -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       networks_api.unassign_device(auth, who, slug, net, dev)
     }
 
     ["api", "orgs", slug, "networks", net, "browse", "enabled"], Put -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       browse_api.set_enabled(req, auth, browse, who, slug, net)
     }
     // The hosting switch, beside the browse switch it is modelled on. The two
     // are independent and independently fail-closed: hosting replicates,
     // browsing observes, and neither implies the other.
     ["api", "orgs", slug, "networks", net, "cloud-hosting", "enabled"], Put -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       networks_api.set_cloud_hosting(req, auth, browse, who, slug, net)
     }
 
     ["api", "orgs", slug, "devices"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       devices_api.create_device(req, auth, who, slug)
     }
     ["api", "orgs", slug, "devices", dev], Patch -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       devices_api.patch_device(req, auth, who, slug, dev)
     }
     ["api", "orgs", slug, "devices", dev], Delete -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       devices_api.delete_device(auth, who, slug, dev)
     }
     ["api", "orgs", slug, "devices", dev, "keys"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       devices_api.add_key(req, auth, who, slug, dev)
     }
     ["api", "orgs", slug, "devices", dev, "keys", key, "retire"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       devices_api.retire_key(auth, who, slug, dev, key)
     }
     ["api", "orgs", slug, "devices", dev, "keys", key, "revoke"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       devices_api.revoke_key(auth, browse, who, slug, dev, key)
     }
 
@@ -501,22 +513,22 @@ fn write_routes(req: Request, auth: AuthContext, browse: Browse) -> Response {
     // this service is true of them: the primary takes them, they publish the
     // zone where they shape it, and a replica answers `elsewhere`'s 409.
     ["dp", "v1", "networks", org, net, "device"], Put -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       dataplane_api.register_device(req, auth, who, org, net)
     }
     ["dp", "v1", "networks", org, net, "device", "keys", nk], Delete -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       dataplane_api.retire_key(req, auth, who, org, net, nk)
     }
     ["dp", "v1", "networks", org, net, "status"], Post -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       dataplane_api.post_status(req, auth, who, org, net)
     }
     // Reporting a collection, not asking for one: the fleet has already
     // deleted the tenant's prefixes when it calls this, and what it is
     // writing here is the record that it did.
     ["dp", "v1", "networks", org, net, "storage"], Delete -> {
-      use who <- with_principal(req, auth.reads)
+      use who <- with_principal(req, auth.reads, Some(auth.writes))
       dataplane_api.collect_storage(auth, who, org, net)
     }
 
@@ -592,13 +604,19 @@ fn internal_routes(req: Request, auth: AuthContext) -> Response {
 fn with_principal(
   req: Request,
   reads: Reads,
+  writes: Option(pool.Pool),
   next: fn(Principal) -> Response,
 ) -> Response {
   // pool.with_connection rather than auth_api.with_db: the latter is
   // Response-typed, and this needs the principal out of the closure so the
   // connection can be released before `next` runs.
-  case pool.with_connection(reads.pool, middleware.check_principal(req, _)) {
-    Ok(Ok(who)) -> next(who)
+  case
+    pool.with_connection(reads.pool, middleware.check_principal_read(req, _))
+  {
+    Ok(Ok(#(who, touch))) -> {
+      middleware.touch_advisory(writes, touch)
+      next(who)
+    }
     Ok(Error(refusal)) -> refusal
     Error(_) -> middleware.error_json(500, "internal", "database unavailable")
   }

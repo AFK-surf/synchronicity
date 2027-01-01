@@ -8,10 +8,14 @@
 %% messages (one at a time — reactivated after each is handled), and
 %% socket death arrives as a message too, so the owning actor can exit
 %% abnormally and be restarted instead of dying silently.
-valid_listen(Address) ->
-    case listen_ip(Address) of
+valid_listen(Address) when is_binary(Address) ->
+    valid_listen(unicode:characters_to_list(Address));
+valid_listen("localhost") ->
+    true;
+valid_listen(Address) when is_list(Address) ->
+    case inet:parse_address(Address) of
         {ok, _} -> true;
-        error -> false
+        {error, _} -> false
     end.
 
 udp_open_active(Address, Port) ->
@@ -34,6 +38,11 @@ listen_ip(Address) when is_binary(Address) ->
     listen_ip(unicode:characters_to_list(Address));
 listen_ip("localhost") ->
     {ok, {127, 0, 0, 1}};
+listen_ip("fly-global-services") ->
+    case inet:getaddr("fly-global-services", inet) of
+        {ok, Ip} -> {ok, Ip};
+        {error, _} -> error
+    end;
 listen_ip(Address) when is_list(Address) ->
     case inet:parse_address(Address) of
         {ok, Ip} -> {ok, Ip};

@@ -297,3 +297,21 @@ pub fn external_mode_rejects_udp_override_test() {
   assert loaded
     == Error("CP_DNS_UDP_LISTEN must NOT be set with CP_DNS_MODE=external")
 }
+
+pub fn udp_override_accepts_fly_global_services_while_tcp_rejects_it_test() {
+  primary_env()
+  envoy.set("CP_DNS_LISTEN", "0.0.0.0:53")
+  envoy.set("CP_DNS_UDP_LISTEN", "fly-global-services:53")
+  let assert Ok(cfg) = config.load()
+  assert cfg.dns_listen == config.Listen("0.0.0.0", 53)
+  assert cfg.dns_udp_listen == config.Listen("fly-global-services", 53)
+
+  envoy.set("CP_DNS_UDP_LISTEN", "not-an-ip:53")
+  let assert Error(_) = config.load()
+
+  envoy.unset("CP_DNS_UDP_LISTEN")
+  envoy.set("CP_DNS_LISTEN", "fly-global-services:53")
+  let assert Error(message) = config.load()
+  assert message
+    == "CP_DNS_LISTEN must be address:port (IPv4, [IPv6], or localhost)"
+}

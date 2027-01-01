@@ -4,7 +4,15 @@
 -module(test_ffi).
 -export([tmp_db/0, kill9/1, rename/2, udp_roundtrip/2, http_get/2]).
 -export([smtp_listen/0, smtp_transcript/0]).
--export([abandon_pool_checkout/2]).
+-export([abandon_pool_checkout/2, suspend_proc/1, resume_proc/1]).
+
+suspend_proc(Pid) ->
+    true = erlang:suspend_process(Pid),
+    nil.
+
+resume_proc(Pid) ->
+    true = erlang:resume_process(Pid),
+    nil.
 
 %% Suspend only the test pool, wait for a real request to reach its
 %% mailbox, then kill that requester before any ownership transfer.
@@ -29,7 +37,7 @@ await_pool_checkout(_Dispatcher, _Borrower, 0) ->
 await_pool_checkout(Dispatcher, Borrower, Attempts) ->
     {messages, Messages} = process_info(Dispatcher, messages),
     case lists:any(fun
-        ({_, {checkout, Caller, _}}) when Caller == Borrower -> true;
+        ({_, {checkout, Caller, _, _, _}}) when Caller == Borrower -> true;
         (_) -> false
     end, Messages) of
         true -> ok;

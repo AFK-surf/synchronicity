@@ -169,7 +169,7 @@ pub fn load() -> Result(Config, String) {
   })
   use dns_listen <- result.try(listen_from("CP_DNS_LISTEN", "0.0.0.0:53"))
   use dns_udp_listen <- result.try(case envoy.get("CP_DNS_UDP_LISTEN") {
-    Ok(text) -> parse_listen("CP_DNS_UDP_LISTEN", text)
+    Ok(text) -> parse_udp_listen("CP_DNS_UDP_LISTEN", text)
     Error(Nil) -> Ok(dns_listen)
   })
   use ns_hosts <- result.try(case dns_mode {
@@ -787,6 +787,25 @@ fn parse_listen(key: String, text: String) -> Result(Listen, String) {
 
 fn listen_error(key: String) -> String {
   key <> " must be address:port (IPv4, [IPv6], or localhost)"
+}
+
+fn parse_udp_listen(key: String, text: String) -> Result(Listen, String) {
+  use #(address, port_text) <- result.try(
+    split_host_port(text) |> result.replace_error(udp_listen_error(key)),
+  )
+  use port <- result.try(
+    parse_port_number(port_text)
+    |> result.replace_error(udp_listen_error(key)),
+  )
+  case address == "fly-global-services" || valid_listen(address) {
+    True -> Ok(Listen(address, port))
+    False -> Error(udp_listen_error(key))
+  }
+}
+
+fn udp_listen_error(key: String) -> String {
+  key
+  <> " must be address:port (IPv4, [IPv6], localhost, or fly-global-services)"
 }
 
 fn split_host_port(text: String) -> Result(#(String, String), Nil) {

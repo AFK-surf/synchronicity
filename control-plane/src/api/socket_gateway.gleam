@@ -14,7 +14,7 @@ import gleam/http/request.{type Request}
 import gleam/http/response.{type Response}
 import gleam/json
 import gleam/list
-import gleam/option.{Some}
+import gleam/option.{type Option, Some}
 import gleam/result
 import gleam/uri
 import mist
@@ -23,6 +23,7 @@ import store/pool.{type Pool}
 pub fn authorize(
   headers: List(#(String, String)),
   db: Pool,
+  writes: Option(Pool),
   slug: String,
   network: String,
 ) -> Result(String, #(Int, String)) {
@@ -30,16 +31,17 @@ pub fn authorize(
     middleware.Bearer(token) -> Ok(token)
     _ -> Error(#(401, "a bearer API key is required"))
   })
-  use who <- result.try(
+  use #(who, touch) <- result.try(
     case
       pool.with_connection(db, fn(conn) {
-        api_key.authenticate(conn, token, middleware.now_unix())
+        api_key.authenticate_read(conn, token, middleware.now_unix())
       })
     {
-      Ok(Ok(who)) -> Ok(who)
+      Ok(Ok(res)) -> Ok(res)
       _ -> Error(#(401, "invalid or expired API key"))
     },
   )
+  middleware.touch_advisory(writes, touch)
   case browse_api.for_download(db, who, slug, network) {
     Ok(#(_, id, _, True)) -> Ok(id)
     Ok(_) -> Error(#(409, "hosting is disabled"))
@@ -51,6 +53,7 @@ pub fn handle(
   req: Request(mist.Connection),
   browse: browse_api.Browse,
   db: Pool,
+  writes: Option(Pool),
   slug: String,
   network: String,
   connect: Bool,
@@ -59,7 +62,7 @@ pub fn handle(
     uri.parse_query(option.unwrap(req.query, "")) |> result.unwrap([])
   let origin = list.key_find(params, "origin") |> result.unwrap("")
   let socket = list.key_find(params, "socket") |> result.unwrap("")
-  case authorize(req.headers, db, slug, network) {
+  case authorize(req.headers, db, writes, slug, network) {
     Error(#(status, message)) -> deny(status, message)
     Ok(network_id) -> {
       let sessions = writer.sessions_for(browse_api.writers(browse), network_id)
@@ -73,7 +76,17 @@ pub fn handle(
             False ->
               case connect {
                 False -> query(session, origin)
-                True -> upgrade(req, session, origin, socket, db, slug, network)
+                True ->
+                  upgrade(
+                    req,
+                    session,
+                    origin,
+                    socket,
+                    db,
+                    writes,
+                    slug,
+                    network,
+                  )
               }
           }
       }
@@ -112,6 +125,7 @@ type State {
     inbox: process.Subject(Message),
     headers: List(#(String, String)),
     db: Pool,
+    writes: Option(Pool),
     slug: String,
     network: String,
     id: Int,
@@ -130,6 +144,7 @@ fn upgrade(
   origin: String,
   socket: String,
   db: Pool,
+  writes: Option(Pool),
   slug: String,
   network: String,
 ) -> Response(mist.ResponseData) {
@@ -146,6 +161,7 @@ fn upgrade(
           inbox,
           req.headers,
           db,
+          writes,
           slug,
           network,
           0,
@@ -234,7 +250,13 @@ fn handle_socket(
       // turn an expiring API key into a permanent credential.
       case
         state.ready,
-        authorize(state.headers, state.db, state.slug, state.network)
+        authorize(
+          state.headers,
+          state.db,
+          state.writes,
+          state.slug,
+          state.network,
+        )
       {
         True, Ok(_) -> {
           process.send_after(state.inbox, 30_000, Tick)

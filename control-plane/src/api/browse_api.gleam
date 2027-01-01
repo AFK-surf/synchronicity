@@ -460,7 +460,7 @@ pub fn set_enabled(
   use enabled <- common.body_decoder(req, decoder)
   use net <- with_network(ctx.reads, who, slug, network, Admin)
   let written =
-    pool.with_connection(ctx.reads.pool, fn(conn) {
+    pool.with_connection(ctx.writes, fn(conn) {
       common.transaction(conn, fn() {
         case
           sqlite.exec(

@@ -432,6 +432,7 @@ pub type Attach {
     /// and the two endpoints sharing one pool costs nothing.
     nonces: Subject(agent.Msg),
     pool: Pool,
+    writes: Option(Pool),
     attach_url: String,
   )
 }
@@ -507,7 +508,7 @@ pub fn handle(
   req: HttpRequest(mist.Connection),
   attach: Attach,
 ) -> HttpResponse(mist.ResponseData) {
-  case dataplane_of(req, attach.pool) {
+  case dataplane_of(req, attach.pool, attach.writes) {
     Error(response) -> response
     Ok(dp) ->
       mist.websocket(
@@ -545,17 +546,21 @@ pub fn handle(
 fn dataplane_of(
   req: HttpRequest(mist.Connection),
   db: Pool,
+  writes: Option(Pool),
 ) -> Result(String, HttpResponse(mist.ResponseData)) {
   case middleware.presented(req.headers) {
     middleware.Bearer(token) ->
       case
         pool.with_connection(db, fn(conn) {
-          dataplane_key.authenticate(conn, token, now_unix())
+          dataplane_key.authenticate_read(conn, token, now_unix())
         })
       {
-        Ok(Ok(who)) ->
+        Ok(Ok(#(who, touch))) ->
           case who.credential {
-            principal.Dataplane(_, dp) -> Ok(dp)
+            principal.Dataplane(_, dp) -> {
+              middleware.touch_advisory(writes, touch)
+              Ok(dp)
+            }
             _ -> Error(refused_http(403, "dataplane_only"))
           }
         Ok(Error(Nil)) -> Error(refused_http(401, "unauthorized"))

@@ -25,7 +25,7 @@
 
 import auth/api_key.{nullable_int}
 import auth/principal.{type Principal, Dataplane, Principal}
-import gleam/option.{type Option}
+import gleam/option.{type Option, None, Some}
 import gleam/string
 import store/sqlite.{type Connection, Blob, Int as VInt, Text}
 import util/id
@@ -128,6 +128,21 @@ pub fn authenticate(
   token: String,
   now: Int,
 ) -> Result(Principal, Nil) {
+  case authenticate_read(conn, token, now) {
+    Ok(#(who, Some(touch))) -> {
+      touch(conn)
+      Ok(who)
+    }
+    Ok(#(who, None)) -> Ok(who)
+    Error(Nil) -> Error(Nil)
+  }
+}
+
+pub fn authenticate_read(
+  conn: Connection,
+  token: String,
+  now: Int,
+) -> Result(#(Principal, Option(fn(Connection) -> Nil)), Nil) {
   case string.starts_with(token, token_prefix) {
     False -> Error(Nil)
     True -> {
@@ -138,20 +153,21 @@ pub fn authenticate(
          WHERE token_hash = ? AND (expires_at IS NULL OR expires_at > ?)"
       case sqlite.query(conn, sql, [Blob(hash), VInt(now)]) {
         Ok([[Text(key_id), VInt(last_used), Text(dp)]]) -> {
-          case now - last_used > use_stamp_interval {
-            True -> {
-              let _ =
-                sqlite.exec(
-                  conn,
-                  "UPDATE dataplane_keys SET last_used_at = ?
-                   WHERE token_hash = ?",
-                  [VInt(now), Blob(hash)],
-                )
-              Nil
-            }
-            False -> Nil
+          let touch = case now - last_used > use_stamp_interval {
+            True ->
+              Some(fn(wconn) {
+                let _ =
+                  sqlite.exec(
+                    wconn,
+                    "UPDATE dataplane_keys SET last_used_at = ?
+                     WHERE token_hash = ?",
+                    [VInt(now), Blob(hash)],
+                  )
+                Nil
+              })
+            False -> None
           }
-          Ok(Principal(system_user_id, Dataplane(key_id, dp)))
+          Ok(#(Principal(system_user_id, Dataplane(key_id, dp)), touch))
         }
         _ -> Error(Nil)
       }

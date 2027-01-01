@@ -78,9 +78,11 @@ fn setup_full(
   seed(conn)
   sqlite.close(conn)
   let assert Ok(api_pool) = db.start_primary_pool(db_path, 2)
+  let assert Ok(read_pool) = db.start_read_pool(db_path, 2)
   let auth =
     auth_api.AuthContext(
-      reads.Reads(api_pool),
+      reads.Reads(read_pool),
+      api_pool,
       "http://cp.test",
       mailer.LogOnly,
       None,
@@ -103,7 +105,7 @@ fn setup_full(
       "anchor",
       "ds",
       router.Writable(auth),
-      router.ExternalZone(api_pool),
+      router.ExternalZone(read_pool),
       browse,
     )
   Env(ctx, db_path)

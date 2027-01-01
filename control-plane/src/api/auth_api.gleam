@@ -18,6 +18,7 @@ import gleam/json
 import gleam/list
 import gleam/option.{type Option, None, Some}
 import gleam/result
+import store/pool
 import store/sqlite.{type Connection, Text}
 import util/id
 import wisp.{type Request, type Response}
@@ -25,11 +26,11 @@ import zone/publish
 
 pub type AuthContext {
   AuthContext(
-    /// Request-scoped connections come from here; every checkout is
-    /// reset to pristine. Held as `Reads` rather than a bare pool so a
-    /// write handler can hand the read half straight to a read handler,
-    /// which is the same half a replica mounts on its own.
+    /// Read-only connections for principal resolution and read handlers,
+    /// isolated from write lock contention under SQLite WAL.
     reads: Reads,
+    /// Read-write connections for mutating handlers and session/OAuth writes.
+    writes: pool.Pool,
     /// Where a link mailed to a person comes back to — the balanced entry
     /// name, not this node's own (`CP_ENTRY_URL`).
     entry_url: String,
@@ -59,7 +60,7 @@ pub type AuthContext {
 /// dies holding one is reclaimed by monitor, so a crashed handler can
 /// never wedge the database write lock.
 pub fn with_db(ctx: AuthContext, next: fn(Connection) -> Response) -> Response {
-  reads.with_db(ctx.reads, next)
+  reads.with_db(reads.Reads(ctx.writes), next)
 }
 
 fn provider_for(ctx: AuthContext, key: String) -> Result(Provider, Nil) {
@@ -562,7 +563,7 @@ pub fn methods(ctx: Option(AuthContext), primary_url: String) -> Response {
 }
 
 fn configured_methods(ctx: AuthContext) -> Response {
-  with_db(ctx, fn(conn) {
+  reads.with_db(ctx.reads, fn(conn) {
     let google_on = option.is_some(ctx.google)
     let github_on = option.is_some(ctx.github)
     let oidc_on = oidc.any_configured(conn)
