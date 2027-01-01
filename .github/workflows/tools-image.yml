@@ -124,10 +124,10 @@ jobs:
           platforms: linux/${{ matrix.arch }}
           outputs: ${{ github.event_name != 'pull_request' && format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', steps.ref.outputs.image) || 'type=cacheonly' }}
           labels: ${{ steps.meta.outputs.labels }}
-          # Each architecture keeps its own cache; `smoke` reads the amd64
-          # scope this writes when it has to build for itself.
-          cache-from: type=gha,scope=${{ matrix.arch }}
-          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+          # Each architecture stores its BuildKit cache in GHCR rather than
+          # Actions Cache so image layers do not exhaust the 10 GiB cache cap.
+          cache-from: type=registry,ref=${{ steps.ref.outputs.image }}:buildcache-${{ matrix.arch }}
+          cache-to: ${{ github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && format('type=registry,ref={0}:buildcache-{1},mode=max', steps.ref.outputs.image, matrix.arch) || '' }}
           provenance: mode=max
           sbom: true
 
@@ -218,9 +218,8 @@ jobs:
   # what is being tested here is packaging, not codegen.
   #
   # A pull request pushes nothing, so there is no manifest to pull and
-  # this builds the amd64 half into the local daemon instead. That build
-  # is nearly free: `image` has just written the amd64 cache scope it
-  # reads, and it exports no cache of its own.
+  # this builds the amd64 half into the local daemon instead, reading
+  # main's amd64 registry cache without exporting a cache of its own.
   smoke:
     name: smoke test the image
     needs: [image, merge]
@@ -239,6 +238,10 @@ jobs:
       - uses: docker/setup-buildx-action@v3
         if: github.event_name == 'pull_request'
 
+      - id: ref
+        if: github.event_name == 'pull_request'
+        run: echo "image=${REGISTRY}/${IMAGE_NAME,,}" >> "$GITHUB_OUTPUT"
+
       - uses: docker/build-push-action@v6
         if: github.event_name == 'pull_request'
         with:
@@ -247,7 +250,7 @@ jobs:
           platforms: linux/amd64
           load: true
           tags: synch-tools:smoke
-          cache-from: type=gha,scope=amd64
+          cache-from: type=registry,ref=${{ steps.ref.outputs.image }}:buildcache-amd64
           # The docker exporter `load: true` needs cannot carry
           # attestations; the published build makes them.
           provenance: false

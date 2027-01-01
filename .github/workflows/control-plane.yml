@@ -192,6 +192,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: control-plane/e2e
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # The SPA, so `run.sh` has a real dashboard to stage into priv/web and
       # ask a *replica* for. Without it the run still passes — the check
       # degrades to comparing the two surfaces' routing — but the one
@@ -221,6 +222,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/setup-lean-core
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
       - run: cd control-plane && make -C csqlite && gleam deps download && gleam export erlang-shipment
       - run: cargo build --release -p synch-cli -p synch-dp
