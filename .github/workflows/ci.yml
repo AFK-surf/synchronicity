@@ -48,6 +48,8 @@ jobs:
           components: clippy
       - uses: ./.github/actions/setup-lean-core
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo clippy --workspace --all-features --all-targets -- -D warnings
       # And the configuration that actually ships. synch-net dev-depends on
@@ -79,6 +81,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/setup-lean-core
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # No network access needed: loopback only, relays and discovery off.
       # --no-fail-fast reports every platform's failures in one round-trip.
       # synch-engine is split into `test-engine` below: its real-network,
@@ -110,6 +114,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/setup-lean-core
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # Split from `test`: real network + real clock per test makes this
       # crate alone slower than the rest of the workspace combined.
       - run: cargo test -p synch-engine --all-features --all-targets --no-fail-fast
@@ -137,6 +143,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: verified-lean
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo test -p synch-verified -p synch-mpt -p synch-store --all-targets
       - run: "cargo test -p synch-engine --test integration -- delegation:: convergence:: trust_boundaries:: replication::"
       - name: Check isolated native ingestion memory
@@ -202,6 +209,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/setup-lean-core
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: ./.github/actions/setup-minio
       - name: Start fake-gcs-server and Azurite
         run: |
@@ -251,6 +260,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/setup-lean-core
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo doc --workspace --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
@@ -338,6 +349,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: ./.github/actions/setup-lean-core
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       # A correctness check on the benchmark, not a performance gate: a shared
       # CI runner's timings are too noisy to threshold, and a benchmark nobody
       # runs rots into one that no longer compiles against the code it measures.
