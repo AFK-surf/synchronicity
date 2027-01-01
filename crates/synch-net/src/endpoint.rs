@@ -830,6 +830,15 @@ mod tests {
             }
         }
         let depths = Depths::default();
+        // Keep a second OFF-level dispatch alive so tracing-core's `has_just_one`
+        // fast path (`Rebuilder::JustOne`) cannot evaluate a newly registered
+        // `iroh::endpoint` callsite via `get_default()` on a parallel test
+        // thread without a subscriber (which poisons it with `Interest::never()`).
+        // Keeping it at `OFF` also avoids raising `LevelFilter::max()` before
+        // `dispatch` joins `LOCKED_DISPATCHERS`.
+        let _keep_dispatch_list = tracing::Dispatch::new(
+            tracing_subscriber::registry().with(tracing_subscriber::filter::LevelFilter::OFF),
+        );
         let dispatch = tracing::Dispatch::new(
             tracing_subscriber::registry()
                 .with(tracing_subscriber::EnvFilter::new("iroh=info"))

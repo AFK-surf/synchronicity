@@ -11,13 +11,7 @@ use std::{
 };
 
 fn synch_bin() -> PathBuf {
-    // Cargo puts integration-test binaries in target/<profile>/deps.
-    let mut path = std::env::current_exe().expect("test binary path");
-    path.pop();
-    if path.ends_with("deps") {
-        path.pop();
-    }
-    path.join(if cfg!(windows) { "synch.exe" } else { "synch" })
+    PathBuf::from(env!("CARGO_BIN_EXE_synch"))
 }
 
 struct Cli {

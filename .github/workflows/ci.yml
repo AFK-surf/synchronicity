@@ -6,7 +6,16 @@ name: CI
 on:
   push:
     branches: [main]
+    # Skip pure control-plane edits (16 VMs / 3 macOS per run), while still
+    # running when the shared Rekor cross-validation fixtures read by
+    # synch-net tests change.
+    paths-ignore:
+      - 'control-plane/**'
+      - '!control-plane/test/fixtures/rekor/**'
   pull_request:
+    paths-ignore:
+      - 'control-plane/**'
+      - '!control-plane/test/fixtures/rekor/**'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
