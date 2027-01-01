@@ -47,11 +47,10 @@ import store/pool.{type Pool}
 @external(erlang, "cp_sys_ffi", "now_unix")
 fn now_unix() -> Int
 
-/// What one download needs to know about itself: the concurrency slot it has
-/// to give back and who to give it back for, plus the path the filename in
+/// What one download needs to know about itself: the path the filename in
 /// `Content-Disposition` comes from.
 type Download {
-  Download(registry: Subject(agent.Msg), holder: String, path: String)
+  Download(path: String)
 }
 
 /// `GET /api/orgs/:slug/networks/:net/browse/file?space=&path=&from=&origin=`
@@ -90,7 +89,7 @@ pub fn handle(
   )
 
   let registry = browse_api.registry(browse)
-  let download = Download(registry, holder, path)
+  let download = Download(path)
   let sessions =
     browse_api.read_sessions(browse, network_id, principal.managed_only(who))
   case browse_api.pick(space, sessions, origin) {
@@ -100,23 +99,21 @@ pub fn handle(
       // hostile page can start one from an `img` tag. The cap is what stops it
       // starting a hundred.
       case agent.claim_stream(registry, holder) {
-        False ->
+        Error(Nil) ->
           deny(
             429,
             "too many downloads open at once (limit "
               <> int.to_string(agent.streams_per_user())
               <> ")",
           )
-        True ->
+        Ok(lease) -> {
+          use <- exception.defer(fn() { agent.release_stream(registry, lease) })
           // Two tunnel steps. The resolve pins the version to its content root
           // and names the origins currently holding it; the read is then
           // addressed *by root*, so a publish landing in between cannot swap
           // the bytes mid-download.
           case agent.ask(first, agent.Resolve(space, path, from)) {
-            Error(refusal) -> {
-              agent.release_stream(registry, holder)
-              deny(status_of(refusal.code), refusal.message)
-            }
+            Error(refusal) -> deny(status_of(refusal.code), refusal.message)
             Ok(agent.Resolved(_origin, root, size, _seq, holders)) -> {
               // A named node serves the bytes it resolved — its blob fetcher
               // pulls missing ranges from peers, bao-verified. Unnamed, holders
@@ -135,10 +132,7 @@ pub fn handle(
                 _ -> first
               }
               case wanted_range(req, size) {
-                Error(Nil) -> {
-                  agent.release_stream(registry, holder)
-                  deny_range(size)
-                }
+                Error(Nil) -> deny_range(size)
                 Ok(#(start, length, partial)) ->
                   stream(
                     req,
@@ -152,11 +146,9 @@ pub fn handle(
                   )
               }
             }
-            Ok(_) -> {
-              agent.release_stream(registry, holder)
-              deny(502, "the daemon answered the wrong question")
-            }
+            Ok(_) -> deny(502, "the daemon answered the wrong question")
           }
+        }
       }
   }
 }
@@ -264,17 +256,16 @@ fn with_slot(
   next: fn(Nil) -> HttpResponse(mist.ResponseData),
 ) -> HttpResponse(mist.ResponseData) {
   case cloud_writer.claim_slot(writers, holder) {
-    False ->
+    Error(Nil) ->
       deny(
         429,
         "too-many-writes: too many writes open at once (limit "
           <> int.to_string(cloud_writer.writes_per_user())
           <> ")",
       )
-    True -> {
-      let response = next(Nil)
-      cloud_writer.release_slot(writers, holder)
-      response
+    Ok(lease) -> {
+      use <- exception.defer(fn() { cloud_writer.release_slot(writers, lease) })
+      next(Nil)
     }
   }
 }
@@ -598,26 +589,17 @@ fn stream(
       False -> []
     }
   ]
-  let response =
-    sized_body.respond(
-      request: req,
-      status: status,
-      headers: headers,
-      length: length,
-      body: fn(sink) {
-        let inbox = process.new_subject()
-        process.send(
-          session.inbox,
-          agent.Fetch(root, size, start, length, inbox),
-        )
-        relay(agent.relay(session), inbox, sink, length)
-      },
-    )
-  // Outside the body, which `respond` runs under a rescue: the slot goes back
-  // however the relay ended, a crash included. Left inside, a crash would hold
-  // it until the lease reclaims it an hour on.
-  record(download)
-  response
+  sized_body.respond(
+    request: req,
+    status: status,
+    headers: headers,
+    length: length,
+    body: fn(sink) {
+      let inbox = process.new_subject()
+      process.send(session.inbox, agent.Fetch(root, size, start, length, inbox))
+      relay(agent.relay(session), inbox, sink, length)
+    },
+  )
 }
 
 /// Feeds the session's events to the relay until the stream ends, one way or
@@ -686,11 +668,6 @@ fn relay(
         Ok(agent.Failed(_next, why)) -> sized_body.Aborted(why)
       }
   }
-}
-
-/// Gives the download's concurrency slot back, however the stream ended.
-fn record(download: Download) -> Nil {
-  agent.release_stream(download.registry, download.holder)
 }
 
 // -- request plumbing --------------------------------------------------------

@@ -3,6 +3,7 @@
 //// provider, and the provider legs' pure edges.
 
 import dnssec/keys
+import exception
 import gleam/crypto
 import gleam/erlang/process
 import gleam/list
@@ -1120,7 +1121,7 @@ pub fn a_poke_does_not_fork_a_second_sweep_timer_test() {
   sqlite.close(conn)
   let calls = process.new_subject()
   let name = process.new_name("t_reconciler_timer")
-  let assert Ok(_) =
+  let assert Ok(started) =
     sup.new(sup.OneForOne)
     |> sup.restart_tolerance(intensity: 10, period: 5)
     |> sup.add(provider_sync.supervised_every(
@@ -1132,6 +1133,8 @@ pub fn a_poke_does_not_fork_a_second_sweep_timer_test() {
       100,
     ))
     |> sup.start
+  process.unlink(started.pid)
+  use <- exception.defer(fn() { process.kill(started.pid) })
 
   // Ten pokes inside the first interval.
   list.each(list.repeat(Nil, 10), fn(_) { provider_sync.poke(name) })

@@ -19,6 +19,7 @@ import gleam/result
 import gleam/uri
 import mist
 import store/pool.{type Pool}
+import store/sqlite
 
 pub fn authorize(
   headers: List(#(String, String)),
@@ -31,21 +32,51 @@ pub fn authorize(
     middleware.Bearer(token) -> Ok(token)
     _ -> Error(#(401, "a bearer API key is required"))
   })
-  use #(who, touch) <- result.try(
-    case
-      pool.with_connection(db, fn(conn) {
-        api_key.authenticate_read(conn, token, middleware.now_unix())
-      })
-    {
-      Ok(Ok(res)) -> Ok(res)
-      _ -> Error(#(401, "invalid or expired API key"))
-    },
-  )
-  middleware.touch_advisory(writes, touch)
-  case browse_api.for_download(db, who, slug, network) {
-    Ok(#(_, id, _, True)) -> Ok(id)
-    Ok(_) -> Error(#(409, "hosting is disabled"))
-    Error(_) -> Error(#(404, "no such managed network"))
+  let now = middleware.now_unix()
+  let looked =
+    pool.with_connection(db, fn(conn) {
+      sqlite.read_transaction(
+        conn,
+        fn(_) { #(503, "database unavailable") },
+        fn() {
+          case api_key.authenticate_read_checked(conn, token, now) {
+            Error(_) -> Error(#(503, "database unavailable"))
+            Ok(Error(Nil)) -> Error(#(401, "invalid or expired API key"))
+            Ok(Ok(#(who, touch))) ->
+              case browse_api.for_download_conn(conn, who, slug, network) {
+                Ok(#(_, id, _, True)) -> Ok(#(id, touch))
+                Ok(_) -> Error(#(409, "hosting is disabled"))
+                Error(browse_api.DownloadDbError) ->
+                  Error(#(503, "database unavailable"))
+                Error(browse_api.DownloadDenied) ->
+                  Error(#(404, "no such managed network"))
+              }
+          }
+        },
+      )
+    })
+  case looked {
+    Error(_) -> Error(#(503, "database unavailable"))
+    Ok(Error(err)) -> Error(err)
+    Ok(Ok(#(id, touch))) -> {
+      middleware.touch_advisory(writes, touch)
+      Ok(id)
+    }
+  }
+}
+
+/// Whether a periodic re-authorization tick may keep an upgraded socket open.
+/// The resolved `network_id` must match the one established at upgrade time so
+/// deleting and recreating a network under the same name cannot drift an open
+/// tunnel onto a new network.
+pub fn tick_authorized(
+  ready: Bool,
+  expected_network_id: String,
+  current: Result(String, #(Int, String)),
+) -> Bool {
+  case ready, current {
+    True, Ok(current_id) -> current_id == expected_network_id
+    _, _ -> False
   }
 }
 
@@ -80,6 +111,7 @@ pub fn handle(
                   upgrade(
                     req,
                     session,
+                    network_id,
                     origin,
                     socket,
                     db,
@@ -122,6 +154,7 @@ type Message {
 type State {
   State(
     session: writer.Session,
+    network_id: String,
     inbox: process.Subject(Message),
     headers: List(#(String, String)),
     db: Pool,
@@ -141,6 +174,7 @@ type State {
 fn upgrade(
   req: Request(mist.Connection),
   session: writer.Session,
+  network_id: String,
   origin: String,
   socket: String,
   db: Pool,
@@ -158,6 +192,7 @@ fn upgrade(
       #(
         State(
           session,
+          network_id,
           inbox,
           req.headers,
           db,
@@ -249,20 +284,23 @@ fn handle_socket(
       // Re-check long-lived bearer authority and hosting; upgrades do not
       // turn an expiring API key into a permanent credential.
       case
-        state.ready,
-        authorize(
-          state.headers,
-          state.db,
-          state.writes,
-          state.slug,
-          state.network,
+        tick_authorized(
+          state.ready,
+          state.network_id,
+          authorize(
+            state.headers,
+            state.db,
+            state.writes,
+            state.slug,
+            state.network,
+          ),
         )
       {
-        True, Ok(_) -> {
+        True -> {
           process.send_after(state.inbox, 30_000, Tick)
           mist.continue(state)
         }
-        _, _ -> stop(conn, "socket opening timed out or authorization ended")
+        False -> stop(conn, "socket opening timed out or authorization ended")
       }
     }
     mist.Binary(data) ->

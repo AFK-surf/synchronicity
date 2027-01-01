@@ -14,6 +14,7 @@ import auth/google
 import auth/session
 import cloud/dataplane
 import dns/name as dns_name
+import dns/rdata
 import dns/serve
 import dns/wire
 import email/mailer
@@ -40,6 +41,7 @@ import util/id
 import wisp
 import wisp/simulate
 import wisp/wisp_mist
+import zone/build
 import zone/model
 import zone/publish
 
@@ -85,8 +87,8 @@ fn harness_sized(pool_size: Int) -> Harness {
       mailer.LogOnly,
       None,
       None,
-      fn(conn, now, actor, change) {
-        publish.publish_in_tx(conn, csk, now, actor, change)
+      fn(conn, now, actor, change, scope) {
+        publish.publish_scoped_in_tx(conn, csk, now, actor, change, scope)
       },
       fn() { Nil },
       [],
@@ -4700,7 +4702,8 @@ pub fn managed_key_migration_preserves_existing_tokens_and_kind_is_fixed_test() 
   let assert Ok(_) =
     sqlite.script(
       conn,
-      "DROP TABLE comma_workspace_orgs;
+      "DROP INDEX presigned_by_expiry;
+       DROP TABLE comma_workspace_orgs;
        CREATE TABLE cue_workspace_orgs (
          cue_workspace_id TEXT PRIMARY KEY,
          org_id           TEXT NOT NULL UNIQUE REFERENCES orgs(id),
@@ -4709,7 +4712,8 @@ pub fn managed_key_migration_preserves_existing_tokens_and_kind_is_fixed_test() 
        );
        PRAGMA user_version = 14;",
     )
-  let assert Ok(17) = migrate.migrate(conn)
+  let assert Ok(migrated_version) = migrate.migrate(conn)
+  assert migrated_version == migrate.build_version()
   let assert Ok(after) =
     sqlite.query(conn, "SELECT * FROM api_keys ORDER BY id", [])
   assert after == before
@@ -4792,6 +4796,59 @@ pub fn socket_gateway_bearer_scope_and_revocation_test() {
   sqlite.close(conn)
   let assert Error(#(401, _)) =
     socket_gateway.authorize(headers, pool, writes, "acme", "prod")
+}
+
+pub fn socket_gateway_distinguishes_db_503_and_rejects_network_recreate_drift_test() {
+  let h = harness()
+  org_with_network(h, "acme", "prod")
+  let #(db_pool, writes) = case h.ctx.api {
+    router.Writable(a) -> #(a.reads.pool, Some(a.writes))
+    router.ReadOnly(r, _) -> #(r.pool, None)
+  }
+  let member_token = mint(h, "acme", "gateway-member", "member")
+  let headers = [#("authorization", "Bearer " <> member_token)]
+
+  // Non-managed key gets 409 when hosting is disabled, then Ok(id1) once enabled.
+  let assert Error(#(409, _)) =
+    socket_gateway.authorize(headers, db_pool, writes, "acme", "prod")
+  assert host_network(h, "acme", "prod", True) == 200
+  let assert Ok(id1) =
+    socket_gateway.authorize(headers, db_pool, writes, "acme", "prod")
+
+  // Deleting and recreating a network under the same name yields a distinct
+  // network_id; the periodic tick must reject the drift rather than keep the
+  // old upgraded socket open on a new network.
+  assert call_json(
+      h,
+      Delete,
+      "/api/orgs/acme/networks/prod",
+      json.object([#("confirm", json.string("prod"))]),
+    ).status
+    == 200
+  assert call_json(
+      h,
+      Post,
+      "/api/orgs/acme/networks",
+      json.object([#("name", json.string("prod"))]),
+    ).status
+    == 200
+  assert host_network(h, "acme", "prod", True) == 200
+  let assert Ok(id2) =
+    socket_gateway.authorize(headers, db_pool, writes, "acme", "prod")
+  assert id1 != id2
+  assert socket_gateway.tick_authorized(True, id1, Ok(id1))
+  assert !socket_gateway.tick_authorized(True, id1, Ok(id2))
+  assert !socket_gateway.tick_authorized(False, id1, Ok(id1))
+  assert !socket_gateway.tick_authorized(
+    True,
+    id1,
+    Error(#(503, "database unavailable")),
+  )
+
+  // Pool / database unavailability must return 503, not masquerade as 401/404.
+  let dead_pool = pool.handle(process.new_name("dead_gw_pool_" <> id.new()), "")
+  let assert Error(#(503, _)) =
+    socket_gateway.authorize(headers, dead_pool, None, "acme", "prod")
 }
 
 /// Local-only server fixture for e2e/socket-gateway.py. The managed actor echoes
@@ -5048,4 +5105,151 @@ pub fn reads_succeed_while_write_pool_is_exhausted_and_holding_write_lock_test()
   let assert Error(sqlite.ConnectionClosed) =
     pool.try_with_connection(dead_pool, fn(_) { Nil })
   middleware.touch_advisory(Some(dead_pool), Some(fn(_) { Nil }))
+}
+
+fn assert_presigned_matches_full_build(h: Harness) -> Nil {
+  let conn = read_db(h)
+  use <- exception.defer(fn() { sqlite.close(conn) })
+  let assert Ok(input) = model.read(conn)
+  let assert Ok(built) = build.build(input)
+  let expected =
+    built
+    |> build.sort_rrsets
+    |> list.map(fn(r) {
+      let wire_bytes =
+        r.rdatas
+        |> list.sort(bit_array.compare)
+        |> list.map(fn(rd) { rdata.rr(r.owner, r.rtype, r.ttl, rd) })
+        |> bit_array.concat
+      #(dns_name.to_string(r.owner), r.rtype, r.ttl, wire_bytes)
+    })
+  let assert Ok(rows) =
+    sqlite.query(
+      conn,
+      "SELECT name, rtype, ttl, rrset_wire
+       FROM presigned_rrsets ORDER BY sort_key, rtype",
+      [],
+    )
+  let actual =
+    list.map(rows, fn(row) {
+      let assert [
+        sqlite.Text(owner),
+        sqlite.Int(rtype),
+        sqlite.Int(ttl),
+        sqlite.Blob(wire_bytes),
+      ] = row
+      #(owner, rtype, ttl, wire_bytes)
+    })
+  assert actual == expected
+}
+
+/// A hosted device assigned to multiple networks must propagate key rotation,
+/// key revocation, and hosting teardown across every network it belongs to,
+/// using the `network_devices_by_device` reverse covering index.
+pub fn shared_hosted_device_multi_network_publish_and_index_test() {
+  let h = harness()
+  org_named(h, "acme")
+  let assert 200 =
+    call_json(
+      h,
+      Post,
+      "/api/orgs/acme/networks",
+      json.object([#("name", json.string("net-a"))]),
+    ).status
+  let assert 200 =
+    call_json(
+      h,
+      Post,
+      "/api/orgs/acme/networks",
+      json.object([#("name", json.string("net-b"))]),
+    ).status
+  assert host_network(h, "acme", "net-a", True) == 200
+  assert host_network(h, "acme", "net-b", True) == 200
+
+  let token = mint_dataplane(h, "fleet")
+  let nk1 = nk()
+  let reg =
+    call(
+      h,
+      keyed(token, Put, "/dp/v1/networks/acme/net-a/device")
+        |> simulate.json_body(
+          json.object([
+            #("label", json.string("cloud-1")),
+            #("nk", json.string(nk1)),
+          ]),
+        ),
+    )
+  assert reg.status == 200
+
+  let conn = read_db(h)
+  let assert Ok([[sqlite.Text(device_id)]]) =
+    sqlite.query(conn, "SELECT id FROM devices WHERE label = ?", [
+      sqlite.Text("cloud-1"),
+    ])
+  // Verify the reverse covering index is selected by the planner.
+  let assert Ok(plan_rows) =
+    sqlite.query(
+      conn,
+      "EXPLAIN QUERY PLAN
+       SELECT o.slug, n.name
+       FROM network_devices nd
+       JOIN networks n ON n.id = nd.network_id
+       JOIN orgs o ON o.id = n.org_id
+       WHERE nd.device_id = ?",
+      [sqlite.Text(device_id)],
+    )
+  let plan_text =
+    plan_rows
+    |> list.map(fn(row) {
+      case row {
+        [_, _, _, sqlite.Text(detail)] -> detail
+        _ -> ""
+      }
+    })
+    |> string.join("\n")
+  sqlite.close(conn)
+  assert string.contains(plan_text, "network_devices_by_device")
+
+  // Assign the same hosted device to `net-b` as well.
+  let assigned =
+    call(
+      h,
+      authed(h, Put, "/api/orgs/acme/networks/net-b/devices/" <> device_id),
+    )
+  assert assigned.status == 200
+  assert_presigned_matches_full_build(h)
+
+  // 1. Rotate key via `net-a`: both `net-a` and `net-b` must receive nk2.
+  let nk2 = nk()
+  let rot =
+    call(
+      h,
+      keyed(token, Put, "/dp/v1/networks/acme/net-a/device")
+        |> simulate.json_body(
+          json.object([
+            #("label", json.string("cloud-1")),
+            #("nk", json.string(nk2)),
+          ]),
+        ),
+    )
+  assert rot.status == 200
+  assert_presigned_matches_full_build(h)
+
+  // 2. Revoke nk1 via `net-a`: both `net-a` and `net-b` must drop nk1.
+  let rev =
+    call(
+      h,
+      keyed(
+        token,
+        Delete,
+        "/dp/v1/networks/acme/net-a/device/keys/" <> nk1 <> "?revoke=1",
+      ),
+    )
+  assert rev.status == 200
+  assert_presigned_matches_full_build(h)
+
+  // 3. Disable hosting on `net-a` (retires `cloud-1` across both networks):
+  //    both `net-a` and `net-b` must drop `cloud-1` and keep NSEC closed.
+  assert host_network(h, "acme", "net-a", False) == 200
+  assert_presigned_matches_full_build(h)
 }

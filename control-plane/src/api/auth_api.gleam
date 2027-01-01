@@ -42,7 +42,7 @@ pub type AuthContext {
     /// serial and re-validates, and the wire follows via the reconciler. The
     /// `Change` says whether the mutation widens what the zone claims, which
     /// is what the transparency gate turns on.
-    publish_in_tx: fn(Connection, Int, String, publish.Change) ->
+    publish_in_tx: fn(Connection, Int, String, publish.Change, publish.Scope) ->
       Result(Int, publish.PublishError),
     /// Runs after a zone mutation commits — a no-op in serve mode (commit
     /// is publication), the reconciler poke in external mode. Never inside

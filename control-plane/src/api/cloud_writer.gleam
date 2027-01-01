@@ -28,6 +28,7 @@ import auth/dataplane_key
 import auth/principal
 import gleam/bit_array
 import gleam/bytes_tree
+import gleam/dict.{type Dict}
 import gleam/dynamic/decode.{type Decoder}
 import gleam/erlang/process.{type Name, type Subject}
 import gleam/http/request.{type Request as HttpRequest}
@@ -48,6 +49,9 @@ import util/id
 
 @external(erlang, "cp_crypto_ffi", "ed25519_verify_safe")
 fn ed25519_verify(message: BitArray, signature: BitArray, key: BitArray) -> Bool
+
+@external(erlang, "erlang", "unique_integer")
+fn unique_slot_id() -> Int
 
 /// The newest write-tunnel protocol version this build speaks. Its own
 /// counter, unrelated to the browse tunnel's.
@@ -76,11 +80,11 @@ const commit_timeout = 600_000
 const credit_timeout = 60_000
 
 /// How many writes one credential may have open at once. Its own pool beside
-/// the download cap, because an upload is longer.
+/// the download cap, because an upload is longer. Slots are tied to the owner
+/// process via `process.monitor` and released via `exception.defer`, so live
+/// long-running uploads are never evicted while crashed owners reclaim
+/// immediately.
 const write_cap = 4
-
-/// How long a claimed write slot may go unreleased before it is reclaimed.
-const write_lease = 3600
 
 /// How long a one-shot question may sit unanswered before the session
 /// reclaims it, after the caller's own timeout has reported.
@@ -178,6 +182,16 @@ pub type Event {
 
 // -- the registry -------------------------------------------------------------
 
+/// A claimed write concurrency slot, released by its unique id so duplicate or
+/// out-of-order releases never drop another in-flight write's lease.
+pub opaque type SlotLease {
+  SlotLease(id: Int)
+}
+
+type WriteSlot {
+  WriteSlot(id: Int, holder: String, monitor: process.Monitor)
+}
+
 /// What the registry is asked.
 pub type Msg {
   /// A node finished its handshake.
@@ -191,13 +205,20 @@ pub type Msg {
   /// A device key was revoked: any session standing on it goes with it.
   DropKey(key_id: String)
   /// One credential is opening a write; answered `False` at the cap.
-  ClaimSlot(holder: String, reply: Subject(Bool))
+  ClaimSlot(
+    holder: String,
+    slot_id: Int,
+    owner: process.Pid,
+    reply: Subject(Bool),
+  )
   /// One credential's write ended, however it ended.
-  ReleaseSlot(holder: String)
+  ReleaseSlot(slot_id: Int)
+  /// An owner process holding one or more write slots exited.
+  SlotOwnerDown(process.Down)
 }
 
 type Registry {
-  Registry(sessions: List(Session), slots: List(#(String, Int)))
+  Registry(sessions: List(Session), slots: List(WriteSlot))
 }
 
 /// A supervised registry, addressed by name.
@@ -212,14 +233,22 @@ pub fn supervised(name: Name(Msg)) -> supervision.ChildSpecification(Nil) {
 pub fn start(
   name: Name(Msg),
 ) -> Result(actor.Started(Subject(Msg)), actor.StartError) {
-  actor.new(Registry([], []))
+  actor.new_with_initialiser(5000, fn(subject) {
+    let selector =
+      process.new_selector()
+      |> process.select(subject)
+      |> process.select_monitors(SlotOwnerDown)
+    actor.initialised(Registry([], []))
+    |> actor.selecting(selector)
+    |> actor.returning(subject)
+    |> Ok
+  })
   |> actor.on_message(handle_registry)
   |> actor.named(name)
   |> actor.start
 }
 
 fn handle_registry(state: Registry, message: Msg) -> actor.Next(Registry, Msg) {
-  let now = now_unix()
   case message {
     Join(session) ->
       actor.continue(Registry(..state, sessions: [session, ..state.sessions]))
@@ -249,34 +278,46 @@ fn handle_registry(state: Registry, message: Msg) -> actor.Next(Registry, Msg) {
       list.each(going, close)
       actor.continue(Registry(..state, sessions: staying))
     }
-    ClaimSlot(holder, reply) -> {
-      let held =
-        list.filter(state.slots, fn(pair) { pair.1 + write_lease > now })
-      let mine = list.filter(held, fn(pair) { pair.0 == holder })
+    ClaimSlot(holder, slot_id, owner, reply) -> {
+      let mine = list.filter(state.slots, fn(slot) { slot.holder == holder })
       case list.length(mine) < write_cap {
         True -> {
+          let monitor = process.monitor(owner)
+          let slot = WriteSlot(slot_id, holder, monitor)
           process.send(reply, True)
-          actor.continue(Registry(..state, slots: [#(holder, now), ..held]))
+          actor.continue(Registry(..state, slots: [slot, ..state.slots]))
         }
         False -> {
           process.send(reply, False)
-          actor.continue(Registry(..state, slots: held))
+          actor.continue(state)
         }
       }
     }
-    ReleaseSlot(holder) ->
-      actor.continue(Registry(..state, slots: release(state.slots, holder)))
+    ReleaseSlot(slot_id) ->
+      actor.continue(
+        Registry(..state, slots: release_write_slot(state.slots, slot_id)),
+      )
+    SlotOwnerDown(process.ProcessDown(monitor, _, _)) ->
+      actor.continue(
+        Registry(
+          ..state,
+          slots: list.filter(state.slots, fn(slot) { slot.monitor != monitor }),
+        ),
+      )
+    SlotOwnerDown(_) -> actor.continue(state)
   }
 }
 
-fn release(
-  slots: List(#(String, Int)),
-  holder: String,
-) -> List(#(String, Int)) {
-  case list.split_while(slots, fn(pair) { pair.0 != holder }) {
-    #(before, [_, ..after]) -> list.append(before, after)
-    #(all, []) -> all
-  }
+fn release_write_slot(slots: List(WriteSlot), slot_id: Int) -> List(WriteSlot) {
+  list.filter(slots, fn(slot) {
+    case slot.id == slot_id {
+      True -> {
+        process.demonitor_process(slot.monitor)
+        False
+      }
+      False -> True
+    }
+  })
 }
 
 /// Ends a session by aborting the connection that owns it.
@@ -306,15 +347,36 @@ pub fn drop_key(registry: Subject(Msg), key_id: String) -> Nil {
 }
 
 /// Takes one of a credential's write slots, or says the cap is reached.
-pub fn claim_slot(registry: Subject(Msg), holder: String) -> Bool {
-  let reply = process.new_subject()
-  process.send(registry, ClaimSlot(holder, reply))
-  process.receive(reply, 2000) |> result.unwrap(False)
+pub fn claim_slot(
+  registry: Subject(Msg),
+  holder: String,
+) -> Result(SlotLease, Nil) {
+  claim_slot_within(registry, holder, 2000)
 }
 
-/// Gives one back. Every path out of a write calls this.
-pub fn release_slot(registry: Subject(Msg), holder: String) -> Nil {
-  process.send(registry, ReleaseSlot(holder))
+/// [`claim_slot`] with an explicit wait budget, exposed so tests can verify
+/// late-grant revocation on timeout without waiting two seconds.
+pub fn claim_slot_within(
+  registry: Subject(Msg),
+  holder: String,
+  timeout_ms: Int,
+) -> Result(SlotLease, Nil) {
+  let slot_id = unique_slot_id()
+  let reply = process.new_subject()
+  process.send(registry, ClaimSlot(holder, slot_id, process.self(), reply))
+  case process.receive(reply, timeout_ms) {
+    Ok(True) -> Ok(SlotLease(slot_id))
+    Ok(False) -> Error(Nil)
+    Error(Nil) -> {
+      process.send(registry, ReleaseSlot(slot_id))
+      Error(Nil)
+    }
+  }
+}
+
+/// Gives one claimed lease back. Safe to call multiple times or out of order.
+pub fn release_slot(registry: Subject(Msg), lease: SlotLease) -> Nil {
+  process.send(registry, ReleaseSlot(lease.id))
 }
 
 /// How many writes one credential may have open at once.
@@ -494,7 +556,7 @@ type Conn {
     inbox: Subject(Ask),
     phase: Phase,
     next_id: Int,
-    waiting: List(#(Int, Waiting)),
+    waiting: Dict(Int, Waiting),
     misses: Int,
   )
 }
@@ -517,7 +579,7 @@ pub fn handle(
           let inbox = process.new_subject()
           process.send_after(inbox, 30_000, Beat)
           #(
-            Conn(attach, dp, inbox, Opening, 1, [], 0),
+            Conn(attach, dp, inbox, Opening, 1, dict.new(), 0),
             Some(
               process.new_selector()
               |> process.select(inbox)
@@ -526,9 +588,9 @@ pub fn handle(
           )
         },
         on_close: fn(state: Conn) {
-          list.each(state.waiting, fn(entry) {
+          dict.each(state.waiting, fn(_, wait) {
             process.send(
-              entry.1.reply,
+              wait.reply,
               Failed("unavailable", "managed tunnel closed"),
             )
           })
@@ -611,7 +673,7 @@ fn socket(
         <<id:big-size(32), seq:big-size(32), data:bits>>, Live(session)
           if session.version >= 3
         -> {
-          case list.key_find(state.waiting, id) {
+          case dict.get(state.waiting, id) {
             Ok(wait) -> process.send(wait.reply, SocketData(seq, data))
             Error(_) -> Nil
           }
@@ -665,9 +727,8 @@ fn incoming(
         // No id names the connection itself: every caller waiting on it is
         // told, and the session ends rather than leaving them to time out.
         Ok(#(0, event)) -> {
-          list.each(state.waiting, fn(entry) {
-            let Waiting(reply, _, _) = entry.1
-            process.send(reply, event)
+          dict.each(state.waiting, fn(_, wait) {
+            process.send(wait.reply, event)
           })
           mist.stop()
         }
@@ -914,7 +975,7 @@ fn forward(
   case json.parse(body, decoder) {
     Error(_) -> mist.continue(state)
     Ok(#(id, event)) -> {
-      case list.key_find(state.waiting, id) {
+      case dict.get(state.waiting, id) {
         Ok(Waiting(reply, _, _)) -> process.send(reply, event)
         Error(Nil) -> Nil
       }
@@ -935,34 +996,34 @@ fn forward(
   }
 }
 
-fn without(waiting: List(#(Int, Waiting)), id: Int) -> List(#(Int, Waiting)) {
-  list.filter(waiting, fn(pair) {
-    case pair.0 == id, pair.1.monitor {
-      True, Some(monitor) -> process.demonitor_process(monitor)
-      _, _ -> Nil
-    }
-    pair.0 != id
-  })
+fn without(waiting: Dict(Int, Waiting), id: Int) -> Dict(Int, Waiting) {
+  case dict.get(waiting, id) {
+    Ok(Waiting(_, _, Some(monitor))) -> process.demonitor_process(monitor)
+    _ -> Nil
+  }
+  dict.delete(waiting, id)
 }
 
 /// Drops one-shot requests whose deadline has passed, replying an error to
 /// each so its caller is not left waiting.
 fn sweep_waiting(state: Conn, now: Int) -> Conn {
-  let #(expired, kept) =
-    list.partition(state.waiting, fn(entry) {
-      case entry.1 {
-        Waiting(_, Some(deadline), _) -> deadline <= now
-        Waiting(_, None, _) -> False
+  let kept =
+    dict.fold(state.waiting, dict.new(), fn(acc, id, wait) {
+      case wait {
+        Waiting(reply, Some(deadline), monitor) if deadline <= now -> {
+          case monitor {
+            Some(m) -> process.demonitor_process(m)
+            None -> Nil
+          }
+          process.send(
+            reply,
+            Failed("unavailable", "the hosted node did not answer"),
+          )
+          acc
+        }
+        _ -> dict.insert(acc, id, wait)
       }
     })
-  list.each(expired, fn(entry) {
-    let Waiting(reply, _, monitor) = entry.1
-    case monitor {
-      Some(m) -> process.demonitor_process(m)
-      None -> Nil
-    }
-    process.send(reply, Failed("unavailable", "the hosted node did not answer"))
-  })
   Conn(..state, waiting: kept)
 }
 
@@ -975,9 +1036,12 @@ fn outgoing(
 ) -> mist.Next(Conn, Ask) {
   case ask, state.phase {
     SocketOwnerDown(process.ProcessDown(monitor, _, _)), _ -> {
-      let gone =
-        list.filter(state.waiting, fn(pair) { pair.1.monitor == Some(monitor) })
-      list.each(gone, fn(pair) { process.send(state.inbox, Cancel(pair.0)) })
+      dict.each(state.waiting, fn(id, wait) {
+        case wait.monitor == Some(monitor) {
+          True -> process.send(state.inbox, Cancel(id))
+          False -> Nil
+        }
+      })
       mist.continue(state)
     }
     SocketOwnerDown(_), _ -> mist.continue(state)
@@ -1043,10 +1107,11 @@ fn outgoing(
         )
       process.send(reply, Assigned(id))
       mist.continue(
-        Conn(..state, next_id: id + 1, waiting: [
-          #(id, Waiting(reply, None, None)),
-          ..state.waiting
-        ]),
+        Conn(
+          ..state,
+          next_id: id + 1,
+          waiting: dict.insert(state.waiting, id, Waiting(reply, None, None)),
+        ),
       )
     }
     Remove(space, path, from, if_match, reply), Live(_) -> {
@@ -1064,10 +1129,15 @@ fn outgoing(
           ]),
         )
       mist.continue(
-        Conn(..state, next_id: id + 1, waiting: [
-          #(id, Waiting(reply, Some(now_unix() + waiting_lease), None)),
-          ..state.waiting
-        ]),
+        Conn(
+          ..state,
+          next_id: id + 1,
+          waiting: dict.insert(
+            state.waiting,
+            id,
+            Waiting(reply, Some(now_unix() + waiting_lease), None),
+          ),
+        ),
       )
     }
     Delegate(mutation, reply), Live(_) -> {
@@ -1082,10 +1152,15 @@ fn outgoing(
           ]),
         )
       mist.continue(
-        Conn(..state, next_id: id + 1, waiting: [
-          #(id, Waiting(reply, Some(now_unix() + waiting_lease), None)),
-          ..state.waiting
-        ]),
+        Conn(
+          ..state,
+          next_id: id + 1,
+          waiting: dict.insert(
+            state.waiting,
+            id,
+            Waiting(reply, Some(now_unix() + waiting_lease), None),
+          ),
+        ),
       )
     }
     Open(_, _, _, _, _, _, reply), _
@@ -1261,10 +1336,15 @@ fn socket_request(
         )
       process.send(reply, Assigned(id))
       mist.continue(
-        Conn(..state, next_id: id + 1, waiting: [
-          #(id, Waiting(reply, deadline, monitor)),
-          ..state.waiting
-        ]),
+        Conn(
+          ..state,
+          next_id: id + 1,
+          waiting: dict.insert(
+            state.waiting,
+            id,
+            Waiting(reply, deadline, monitor),
+          ),
+        ),
       )
     }
   }

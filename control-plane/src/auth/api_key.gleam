@@ -146,8 +146,24 @@ pub fn authenticate_read(
   token: String,
   now: Int,
 ) -> Result(#(Principal, Option(fn(Connection) -> Nil)), Nil) {
+  case authenticate_read_checked(conn, token, now) {
+    Ok(result) -> result
+    Error(_) -> Error(Nil)
+  }
+}
+
+/// Like [`authenticate_read`], but keeps SQLite errors distinct from invalid
+/// or expired tokens so callers can answer `503` instead of a false `401`.
+pub fn authenticate_read_checked(
+  conn: Connection,
+  token: String,
+  now: Int,
+) -> Result(
+  Result(#(Principal, Option(fn(Connection) -> Nil)), Nil),
+  sqlite.Error,
+) {
   case string.starts_with(token, token_prefix) {
-    False -> Error(Nil)
+    False -> Ok(Error(Nil))
     True -> {
       let hash = id.hash_token(token)
       let sql =
@@ -156,6 +172,7 @@ pub fn authenticate_read(
          FROM api_keys
          WHERE token_hash = ? AND (expires_at IS NULL OR expires_at > ?)"
       case sqlite.query(conn, sql, [Blob(hash), VInt(now)]) {
+        Error(e) -> Error(e)
         Ok([
           [
             Text(key_id),
@@ -183,7 +200,7 @@ pub fn authenticate_read(
           // a network, or a network without `join`, is a row that cannot be
           // written. The empty-string arm is unreachable and answers `Error`
           // rather than inventing a credential out of a broken row.
-          case role, network_id {
+          Ok(case role, network_id {
             "join", "" -> Error(Nil)
             "join", network ->
               Ok(#(
@@ -194,9 +211,9 @@ pub fn authenticate_read(
               Ok(#(Principal(created_by, ManagedData(key_id, org_id)), touch))
             _, _ ->
               Ok(#(Principal(created_by, ApiKey(key_id, org_id, role)), touch))
-          }
+          })
         }
-        _ -> Error(Nil)
+        Ok(_) -> Ok(Error(Nil))
       }
     }
   }

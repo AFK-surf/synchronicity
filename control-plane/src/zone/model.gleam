@@ -10,6 +10,7 @@ import gleam/bit_array
 import gleam/crypto
 import gleam/dict
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import provider/state as provider_state
@@ -121,6 +122,18 @@ pub fn read(conn: Connection) -> Result(ZoneInput, ModelError) {
     shed,
     config.endpoints(),
   ))
+}
+
+/// Reads only the servable Rekor proof records for `meta` without scanning
+/// product tables — used by incremental publish to detect cross-transaction
+/// `rekor-publish` drift and self-heal into a full rebuild.
+pub fn read_rekor_proofs_for_meta(
+  conn: Connection,
+  meta: ZoneMeta,
+) -> Result(List(#(Int, String)), ModelError) {
+  use keys <- result.try(live_keys(conn, meta))
+  use #(proofs, _) <- result.try(read_rekor_proofs(conn, keys))
+  Ok(proofs)
 }
 
 /// The digests of the DNSKEY rdata this zone currently publishes — what the
@@ -264,14 +277,87 @@ pub fn health(conn: Connection) -> Result(#(Int, Int), Nil) {
   case
     sqlite.query(
       conn,
-      "SELECT m.soa_serial, min(p.sig_expires_at)
-       FROM zone_meta m, presigned_rrsets p",
+      "SELECT m.soa_serial, (SELECT min(sig_expires_at) FROM presigned_rrsets)
+       FROM zone_meta m WHERE m.id = 1",
       [],
     )
   {
     Ok([[sqlite.Int(serial), sqlite.Int(expires)]]) -> Ok(#(serial, expires))
     _ -> Error(Nil)
   }
+}
+
+/// The lexicographically first nameserver (used as SOA MNAME) in O(1) without
+/// loading all product tables.
+pub fn read_first_ns(
+  conn: Connection,
+  apex: Name,
+) -> Result(Option(Name), ModelError) {
+  use rows <- result.try(
+    sqlite.query(
+      conn,
+      "SELECT hostname FROM zone_ns ORDER BY hostname LIMIT 1",
+      [],
+    )
+    |> result.map_error(Db),
+  )
+  case rows {
+    [] -> Ok(None)
+    [[Text(hostname)]] -> {
+      let full = case string.contains(hostname, ".") {
+        True -> hostname
+        False -> hostname <> "." <> name.to_string(apex)
+      }
+      case name.parse(full) {
+        Ok(host) -> Ok(Some(host))
+        Error(Nil) -> Error(BadStoredName(hostname))
+      }
+    }
+    _ -> Error(Db(sqlite.Protocol))
+  }
+}
+
+/// Constructs the canonical membership owner `_synchronicity.<net>.<slug>.<apex>`.
+pub fn network_owner(
+  apex: Name,
+  slug: String,
+  network: String,
+) -> Result(Name, ModelError) {
+  let full =
+    "_synchronicity." <> network <> "." <> slug <> "." <> name.to_string(apex)
+  case name.parse(full) {
+    Ok(owner) -> Ok(owner)
+    Error(Nil) -> Error(BadStoredName(full))
+  }
+}
+
+/// Point-reads the non-revoked members of a single `(slug, network)` without
+/// scanning the rest of the zone.
+pub fn read_network_members(
+  conn: Connection,
+  slug: String,
+  network: String,
+) -> Result(List(Member), ModelError) {
+  let sql =
+    "SELECT d.label, k.nk_z32, coalesce(d.relay, ''), coalesce(d.addr, '')
+     FROM orgs o
+     JOIN networks n ON n.org_id = o.id
+     JOIN network_devices nd ON nd.network_id = n.id
+     JOIN devices d ON d.id = nd.device_id
+     JOIN device_keys k ON k.device_id = d.id
+     WHERE o.slug = ? AND n.name = ? AND k.state != 'revoked'
+     ORDER BY d.label, k.added_at"
+  use rows <- result.try(
+    sqlite.query(conn, sql, [Text(slug), Text(network)])
+    |> result.map_error(Db),
+  )
+  list.try_map(rows, fn(row) {
+    case row {
+      [Text(label), Text(nk), Text(relay), Text(addr)] ->
+        Ok(Member(label, nk, relay, addr))
+      _ -> Error(Db(sqlite.Protocol))
+    }
+  })
 }
 
 pub fn read_meta(conn: Connection) -> Result(ZoneMeta, ModelError) {

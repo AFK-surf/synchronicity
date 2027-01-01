@@ -25,18 +25,25 @@
  * followed by that many payload bytes ({packet,4} on the BEAM side).
  *
  * Requests (first payload byte is the opcode):
- *   0x01 OPEN   u8 mode (0 ro | 1 rw | 2 rwc), path = rest of frame
- *   0x02 EXEC   u32 sql_len, sql, u16 nparams, nparams TLV values
- *   0x03 CLOSE  (empty)
- *   0x04 SCRIPT sql = rest of frame     -- sqlite3_exec, no params, no rows
- *   0x05 RESET  (empty)  -- close + reopen the OPENed path: discards all
- *                           connection state and picks up a replaced file
+ *   0x01 OPEN     u8 mode (0 ro | 1 rw | 2 rwc), path = rest of frame
+ *   0x02 EXEC     u32 sql_len, sql, u16 nparams, nparams TLV values
+ *   0x03 CLOSE    (empty)
+ *   0x04 SCRIPT   sql = rest of frame     -- sqlite3_exec, no params, no rows
+ *   0x05 RESET    (empty)  -- close + reopen the OPENed path: discards all
+ *                             connection state and picks up a replaced file
+ *   0x06 CHECKOUT u8 zero_busy_timeout, u32 build_version,
+ *                 u32 pragmas_len, pragmas
+ *                 -- fast pooled checkout: lstat (st_dev, st_ino) + authorizer
+ *                    dirty bits decide whether to reuse the open handle or
+ *                    reopen; rolls back any stray tx, re-applies pragmas only
+ *                    when needed, sets busy_timeout, and verifies user_version
+ *   0x07 RELEASE  (empty)  -- rollback only if !sqlite3_get_autocommit(db)
  *
  * Responses:
- *   0x81 OK
- *   0x82 DONE   i64 changes, i64 last_insert_rowid
+ *   0x81 OK     [u8 in_tx for OP_SCRIPT]
+ *   0x82 DONE   i64 changes, i64 last_insert_rowid, u8 in_tx
  *   0x83 ROWS   u16 ncols, ncols x (u32 len, name), u32 nrows,
- *               nrows x ncols TLV values
+ *               nrows x ncols TLV values, u8 in_tx
  *   0x84 ERR    i32 extended errcode, u32 len, message
  *
  * Value TLV: 0x00 NULL | 0x01 INT i64 | 0x02 FLOAT f64 (IEEE bits)
@@ -531,6 +538,8 @@ enum {
   OP_CLOSE = 0x03,
   OP_SCRIPT = 0x04,
   OP_RESET = 0x05,
+  OP_CHECKOUT = 0x06,
+  OP_RELEASE = 0x07,
   RESP_OK = 0x81,
   RESP_DONE = 0x82,
   RESP_ROWS = 0x83,
@@ -814,7 +823,117 @@ static void put_column(Buf *b, sqlite3_stmt *stmt, int col) {
   }
 }
 
-static void handle_exec(sqlite3 *db, Cur *c) {
+/* ---- statement cache & authorizer state -------------------------------- */
+
+typedef struct {
+  int wrote_temp;
+  int changed_pragma;
+  int internal_pragma;
+  int saw_uncacheable;
+} AuthState;
+
+#define STMT_CACHE_CAP 16
+#define STMT_CACHE_MAX_SQL 4096u
+
+typedef struct {
+  char *sql;
+  size_t sql_len;
+  uint64_t hash;
+  uint64_t last_used;
+  sqlite3_stmt *stmt;
+} StmtSlot;
+
+typedef struct {
+  StmtSlot slots[STMT_CACHE_CAP];
+  uint64_t clock;
+} StmtCache;
+
+static uint64_t fnv1a_64(const uint8_t *data, size_t len) {
+  uint64_t h = 14695981039346656037ULL;
+  for (size_t i = 0; i < len; i++) {
+    h ^= (uint64_t)data[i];
+    h *= 1099511628211ULL;
+  }
+  return h;
+}
+
+static void stmt_cache_clear(StmtCache *sc) {
+  for (size_t i = 0; i < STMT_CACHE_CAP; i++) {
+    if (sc->slots[i].stmt) sqlite3_finalize(sc->slots[i].stmt);
+    free(sc->slots[i].sql);
+    sc->slots[i].sql = NULL;
+    sc->slots[i].sql_len = 0;
+    sc->slots[i].hash = 0;
+    sc->slots[i].last_used = 0;
+    sc->slots[i].stmt = NULL;
+  }
+}
+
+static int stmt_cache_find(StmtCache *sc, const uint8_t *sql, size_t sql_len,
+                           uint64_t hash) {
+  for (size_t i = 0; i < STMT_CACHE_CAP; i++) {
+    StmtSlot *s = &sc->slots[i];
+    if (s->stmt && s->hash == hash && s->sql_len == sql_len &&
+        memcmp(s->sql, sql, sql_len) == 0) {
+      s->last_used = ++sc->clock;
+      return (int)i;
+    }
+  }
+  return -1;
+}
+
+static void stmt_cache_put(StmtCache *sc, const uint8_t *sql, size_t sql_len,
+                           uint64_t hash, sqlite3_stmt *stmt) {
+  size_t victim = 0;
+  uint64_t oldest = UINT64_MAX;
+  for (size_t i = 0; i < STMT_CACHE_CAP; i++) {
+    if (!sc->slots[i].stmt) {
+      victim = i;
+      break;
+    }
+    if (sc->slots[i].last_used < oldest) {
+      oldest = sc->slots[i].last_used;
+      victim = i;
+    }
+  }
+  char *copy = malloc(sql_len);
+  if (!copy) {
+    sqlite3_finalize(stmt);
+    return;
+  }
+  memcpy(copy, sql, sql_len);
+  if (sc->slots[victim].stmt) sqlite3_finalize(sc->slots[victim].stmt);
+  free(sc->slots[victim].sql);
+  sc->slots[victim].sql = copy;
+  sc->slots[victim].sql_len = sql_len;
+  sc->slots[victim].hash = hash;
+  sc->slots[victim].last_used = ++sc->clock;
+  sc->slots[victim].stmt = stmt;
+}
+
+static void finish_stmt(StmtCache *sc, int cache_idx, int cacheable,
+                        int succeeded, int is_schema_err, const uint8_t *sql,
+                        size_t sql_len, uint64_t hash, sqlite3_stmt *stmt) {
+  if (is_schema_err) {
+    if (cache_idx < 0) sqlite3_finalize(stmt);
+    stmt_cache_clear(sc);
+    return;
+  }
+  if (cache_idx >= 0) {
+    sqlite3_reset(stmt);
+    sqlite3_clear_bindings(stmt);
+    return;
+  }
+  if (cacheable && succeeded) {
+    sqlite3_reset(stmt);
+    sqlite3_clear_bindings(stmt);
+    stmt_cache_put(sc, sql, sql_len, hash, stmt);
+    return;
+  }
+  sqlite3_finalize(stmt);
+}
+
+static void handle_exec(sqlite3 *db, StmtCache *sc, AuthState *auth, Cur *c) {
   uint32_t sql_len = get_u32(c);
   const uint8_t *sql = get_bytes(c, sql_len);
   uint16_t nparams = c->truncated ? 0 : get_u16(c);
@@ -830,46 +949,62 @@ static void handle_exec(sqlite3 *db, Cur *c) {
   }
 
   sqlite3_stmt *stmt = NULL;
-  const char *tail = NULL;
-  int rc = sqlite3_prepare_v2(db, (const char *)sql, (int)sql_len, &stmt, &tail);
-  if (rc != SQLITE_OK) {
-    reply_err_db(db);
-    return;
+  uint64_t hash = 0;
+  int cache_idx = -1;
+  int cacheable = 0;
+  if (sql_len <= STMT_CACHE_MAX_SQL) {
+    hash = fnv1a_64(sql, sql_len);
+    cache_idx = stmt_cache_find(sc, sql, sql_len, hash);
   }
-  if (!stmt) {
-    /* Whitespace/comment-only SQL: nothing to run. */
-    reply_err_msg(SQLITE_MISUSE, "empty statement");
-    return;
-  }
-  /* One statement per EXEC; scripts go through SCRIPT. Anything but
-   * whitespace/semicolons after the first statement is refused. */
-  const char *rest = tail;
-  const char *sql_end = (const char *)sql + sql_len;
-  while (rest && rest < sql_end &&
-         (*rest == ' ' || *rest == '\n' || *rest == '\t' || *rest == '\r' ||
-          *rest == ';'))
-    rest++;
-  if (rest && rest < sql_end) {
-    sqlite3_finalize(stmt);
-    reply_err_msg(SQLITE_MISUSE, "EXEC takes a single statement (use SCRIPT)");
-    return;
+  if (cache_idx >= 0) {
+    stmt = sc->slots[cache_idx].stmt;
+  } else {
+    const char *tail = NULL;
+    auth->saw_uncacheable = 0;
+    unsigned int prep_flags =
+        sql_len <= STMT_CACHE_MAX_SQL ? SQLITE_PREPARE_PERSISTENT : 0u;
+    int rc = sqlite3_prepare_v3(db, (const char *)sql, (int)sql_len, prep_flags,
+                                &stmt, &tail);
+    if (rc != SQLITE_OK) {
+      reply_err_db(db);
+      return;
+    }
+    if (!stmt) {
+      /* Whitespace/comment-only SQL: nothing to run. */
+      reply_err_msg(SQLITE_MISUSE, "empty statement");
+      return;
+    }
+    /* One statement per EXEC; scripts go through SCRIPT. Anything but
+     * whitespace/semicolons after the first statement is refused. */
+    const char *rest = tail;
+    const char *sql_end = (const char *)sql + sql_len;
+    while (rest && rest < sql_end &&
+           (*rest == ' ' || *rest == '\n' || *rest == '\t' || *rest == '\r' ||
+            *rest == ';'))
+      rest++;
+    if (rest && rest < sql_end) {
+      sqlite3_finalize(stmt);
+      reply_err_msg(SQLITE_MISUSE, "EXEC takes a single statement (use SCRIPT)");
+      return;
+    }
+    cacheable = (sql_len <= STMT_CACHE_MAX_SQL && !auth->saw_uncacheable);
   }
 
   int expected = sqlite3_bind_parameter_count(stmt);
   if (expected != (int)nparams) {
-    sqlite3_finalize(stmt);
+    finish_stmt(sc, cache_idx, 0, 0, 0, sql, sql_len, hash, stmt);
     reply_err_msg(SQLITE_MISUSE, "parameter count mismatch");
     return;
   }
   for (int i = 1; i <= expected; i++) {
-    rc = bind_param(stmt, i, c);
+    int rc = bind_param(stmt, i, c);
     if (c->truncated) {
-      sqlite3_finalize(stmt);
+      finish_stmt(sc, cache_idx, 0, 0, 0, sql, sql_len, hash, stmt);
       reply_err_msg(SQLITE_MISUSE, "truncated parameter");
       return;
     }
     if (rc != SQLITE_OK) {
-      sqlite3_finalize(stmt);
+      finish_stmt(sc, cache_idx, 0, 0, 0, sql, sql_len, hash, stmt);
       reply_err_db(db);
       return;
     }
@@ -877,24 +1012,37 @@ static void handle_exec(sqlite3 *db, Cur *c) {
   /* Strict framing: trailing bytes mean the encoder and this parser
    * disagree — refuse loudly rather than diverge silently. */
   if (c->pos != c->len) {
-    sqlite3_finalize(stmt);
+    finish_stmt(sc, cache_idx, 0, 0, 0, sql, sql_len, hash, stmt);
     reply_err_msg(SQLITE_MISUSE, "trailing bytes after parameters");
+    return;
+  }
+
+  /* Step FIRST before inspecting column count/names so SQLite's automatic
+   * re-prepare after a concurrent schema change (e.g. ALTER TABLE ADD COLUMN)
+   * updates column metadata on a cached persistent statement. */
+  int first_rc = sqlite3_step(stmt);
+  if (first_rc != SQLITE_ROW && first_rc != SQLITE_DONE) {
+    int errcode = sqlite3_extended_errcode(db);
+    const char *msg = sqlite3_errmsg(db);
+    char *msg_copy = strdup(msg ? msg : "step failed");
+    finish_stmt(sc, cache_idx, 0, 0, (first_rc & 0xff) == SQLITE_SCHEMA, sql,
+                sql_len, hash, stmt);
+    reply_err_msg(errcode, msg_copy ? msg_copy : "step failed");
+    free(msg_copy);
     return;
   }
 
   int ncols = sqlite3_column_count(stmt);
   if (ncols == 0) {
-    rc = sqlite3_step(stmt);
-    if (rc != SQLITE_DONE) {
-      sqlite3_finalize(stmt);
-      reply_err_db(db);
-      return;
-    }
-    sqlite3_finalize(stmt);
+    uint64_t changes = (uint64_t)sqlite3_changes64(db);
+    uint64_t rowid = (uint64_t)sqlite3_last_insert_rowid(db);
+    uint8_t in_tx = sqlite3_get_autocommit(db) ? 0 : 1;
+    finish_stmt(sc, cache_idx, cacheable, 1, 0, sql, sql_len, hash, stmt);
     Buf b = {0};
     put_u8(&b, RESP_DONE);
-    put_u64(&b, (uint64_t)sqlite3_changes64(db));
-    put_u64(&b, (uint64_t)sqlite3_last_insert_rowid(db));
+    put_u64(&b, changes);
+    put_u64(&b, rowid);
+    put_u8(&b, in_tx);
     send_frame(&b);
     free(b.data);
     return;
@@ -914,30 +1062,38 @@ static void handle_exec(sqlite3 *db, Cur *c) {
   size_t nrows_at = b.len;
   put_u32(&b, 0);
   uint32_t nrows = 0;
+  int rc = first_rc;
   for (;;) {
-    rc = sqlite3_step(stmt);
     if (rc == SQLITE_ROW) {
       for (int i = 0; i < ncols; i++) put_column(&b, stmt, i);
       nrows++;
-      if (b.len > MAX_RESP) {
-        sqlite3_finalize(stmt);
+      if (b.len + 1 > MAX_RESP) {
+        finish_stmt(sc, cache_idx, 0, 0, 0, sql, sql_len, hash, stmt);
         free(b.data);
         reply_err_msg(SQLITE_TOOBIG, "result set too large");
         return;
       }
+      rc = sqlite3_step(stmt);
       continue;
     }
     if (rc == SQLITE_DONE) break;
-    sqlite3_finalize(stmt);
+    int errcode = sqlite3_extended_errcode(db);
+    const char *msg = sqlite3_errmsg(db);
+    char *msg_copy = strdup(msg ? msg : "step failed");
+    finish_stmt(sc, cache_idx, 0, 0, (rc & 0xff) == SQLITE_SCHEMA, sql, sql_len,
+                hash, stmt);
     free(b.data);
-    reply_err_db(db);
+    reply_err_msg(errcode, msg_copy ? msg_copy : "step failed");
+    free(msg_copy);
     return;
   }
-  sqlite3_finalize(stmt);
+  uint8_t in_tx = sqlite3_get_autocommit(db) ? 0 : 1;
+  finish_stmt(sc, cache_idx, cacheable, 1, 0, sql, sql_len, hash, stmt);
   b.data[nrows_at] = (uint8_t)(nrows >> 24);
   b.data[nrows_at + 1] = (uint8_t)(nrows >> 16);
   b.data[nrows_at + 2] = (uint8_t)(nrows >> 8);
   b.data[nrows_at + 3] = (uint8_t)nrows;
+  put_u8(&b, in_tx);
   send_frame(&b);
   free(b.data);
 }
@@ -950,21 +1106,87 @@ static void handle_exec(sqlite3 *db, Cur *c) {
  * runs needs either, and denying them keeps a compromised query from
  * touching the signing key (or anything else) that shares the granted
  * directory — a distinction the kernel confinement cannot draw, and the
- * one layer that still holds on a host without Landlock. */
-static int deny_second_file(void *unused, int action, const char *a,
-                            const char *b, const char *c, const char *d) {
-  (void)unused;
+ * one layer that still holds on a host without Landlock.
+ *
+ * The same authorizer also tracks the two 1-bit dirty flags that let
+ * OP_CHECKOUT keep the open sqlite3* handle across checkouts without
+ * leaking connection-local state between borrowers:
+ *   - wrote_temp: any temp-schema object creation/mutation (forces reopen)
+ *   - changed_pragma: any user PRAGMA (forces reopen on next checkout so
+ *     connection-level flags like query_only cannot leak between borrowers)
+ */
+static int deny_second_file(void *ud, int action, const char *a, const char *b,
+                            const char *c, const char *d) {
   (void)a;
   (void)b;
-  (void)c;
   (void)d;
   if (action == SQLITE_ATTACH || action == SQLITE_DETACH) return SQLITE_DENY;
+  AuthState *st = (AuthState *)ud;
+  if (!st) return SQLITE_OK;
+  switch (action) {
+    case SQLITE_CREATE_TEMP_INDEX:
+    case SQLITE_CREATE_TEMP_TABLE:
+    case SQLITE_CREATE_TEMP_TRIGGER:
+    case SQLITE_CREATE_TEMP_VIEW:
+    case SQLITE_DROP_TEMP_INDEX:
+    case SQLITE_DROP_TEMP_TABLE:
+    case SQLITE_DROP_TEMP_TRIGGER:
+    case SQLITE_DROP_TEMP_VIEW:
+      st->wrote_temp = 1;
+      st->saw_uncacheable = 1;
+      break;
+    case SQLITE_PRAGMA:
+      if (!st->internal_pragma) {
+        st->changed_pragma = 1;
+        st->saw_uncacheable = 1;
+      }
+      break;
+    case SQLITE_CREATE_INDEX:
+    case SQLITE_CREATE_TABLE:
+    case SQLITE_CREATE_TRIGGER:
+    case SQLITE_CREATE_VIEW:
+    case SQLITE_CREATE_VTABLE:
+    case SQLITE_DROP_INDEX:
+    case SQLITE_DROP_TABLE:
+    case SQLITE_DROP_TRIGGER:
+    case SQLITE_DROP_VIEW:
+    case SQLITE_DROP_VTABLE:
+    case SQLITE_ALTER_TABLE:
+    case SQLITE_REINDEX:
+    case SQLITE_ANALYZE:
+      st->saw_uncacheable = 1;
+      if (c && strcmp(c, "temp") == 0) st->wrote_temp = 1;
+      break;
+    case SQLITE_INSERT:
+    case SQLITE_UPDATE:
+    case SQLITE_DELETE:
+      if (c && strcmp(c, "temp") == 0) {
+        st->wrote_temp = 1;
+        st->saw_uncacheable = 1;
+      }
+      break;
+    default:
+      break;
+  }
   return SQLITE_OK;
+}
+
+static void close_handle(sqlite3 **db, sqlite3_stmt **uv_stmt, StmtCache *sc) {
+  stmt_cache_clear(sc);
+  if (*uv_stmt) {
+    sqlite3_finalize(*uv_stmt);
+    *uv_stmt = NULL;
+  }
+  if (*db) {
+    sqlite3_close_v2(*db);
+    *db = NULL;
+  }
 }
 
 /* Opens `zpath` with the mode's flags and the full hostile-file hardening
  * applied. On failure the handle is closed and *out is NULL. */
-static int open_hardened(const char *zpath, uint8_t mode, sqlite3 **out) {
+static int open_hardened(const char *zpath, uint8_t mode, AuthState *auth,
+                         sqlite3 **out) {
   /* NOFOLLOW in every mode: the database is opened by absolute path and
    * the replica refresh contract is an atomic rename, never a symlink, so
    * a symlinked target is always someone redirecting the open — and for a
@@ -993,12 +1215,72 @@ static int open_hardened(const char *zpath, uint8_t mode, sqlite3 **out) {
   sqlite3_limit(db, SQLITE_LIMIT_VDBE_OP, 250000);
   sqlite3_busy_timeout(db, 5000);
   sqlite3_exec(db, "PRAGMA cell_size_check=ON", NULL, NULL, NULL);
+  auth->wrote_temp = 0;
+  auth->changed_pragma = 0;
+  auth->internal_pragma = 0;
+  auth->saw_uncacheable = 0;
   /* ATTACH / VACUUM INTO / DETACH are refused (see deny_second_file):
    * the sandbox grants one directory, so SQL must not be able to name a
    * file in it beyond the database. */
-  sqlite3_set_authorizer(db, deny_second_file, NULL);
+  sqlite3_set_authorizer(db, deny_second_file, auth);
   *out = db;
   return SQLITE_OK;
+}
+
+static int is_memory_path(const char *path) {
+  return path && strcmp(path, ":memory:") == 0;
+}
+
+/* Open a database path and capture its exact (st_dev, st_ino) identity without
+ * a TOCTOU race against an atomic rename (e.g. Litestream snapshot swap).
+ * For non-:memory: paths, lstat before and after open_hardened; if the file
+ * existed before open and its (dev, ino) changed across open_hardened, close
+ * and retry up to 2 times so the recorded identity always matches the opened
+ * handle. */
+static int open_with_identity(const char *path, uint8_t mode, AuthState *auth,
+                              sqlite3 **out_db, sqlite3_stmt **uv_stmt,
+                              StmtCache *sc, dev_t *out_dev, ino_t *out_ino,
+                              int *out_have_id) {
+  int is_mem = is_memory_path(path);
+  int last_rc = SQLITE_CANTOPEN;
+  for (int attempt = 0; attempt < 3; attempt++) {
+    close_handle(out_db, uv_stmt, sc);
+    *out_have_id = 0;
+    struct stat st_before = {0};
+    int had_before = 0;
+    if (!is_mem) {
+      if (lstat(path, &st_before) == 0) {
+        if (!S_ISREG(st_before.st_mode)) {
+          return SQLITE_CANTOPEN;
+        }
+        had_before = 1;
+      } else if (errno == ENOENT && mode == 2) {
+        had_before = 0;
+      } else {
+        return SQLITE_CANTOPEN;
+      }
+    }
+    last_rc = open_hardened(path, mode, auth, out_db);
+    if (last_rc != SQLITE_OK) return last_rc;
+    if (is_mem) return SQLITE_OK;
+
+    struct stat st_after = {0};
+    if (lstat(path, &st_after) == 0 && S_ISREG(st_after.st_mode)) {
+      if (!had_before ||
+          (st_before.st_dev == st_after.st_dev &&
+           st_before.st_ino == st_after.st_ino)) {
+        *out_dev = st_after.st_dev;
+        *out_ino = st_after.st_ino;
+        *out_have_id = 1;
+        return SQLITE_OK;
+      }
+    }
+    /* Path was atomically replaced across open_hardened; close and retry. */
+    last_rc = SQLITE_CANTOPEN;
+  }
+  close_handle(out_db, uv_stmt, sc);
+  *out_have_id = 0;
+  return last_rc;
 }
 
 int main(int argc, char **argv) {
@@ -1025,8 +1307,18 @@ int main(int argc, char **argv) {
   sqlite3_hard_heap_limit64(256 * 1024 * 1024);
 
   sqlite3 *db = NULL;
+  sqlite3_stmt *uv_stmt = NULL;
+  StmtCache stmt_cache = {{{0}}, 0};
+  AuthState auth = {0, 0, 0, 0};
   char *saved_path = NULL;
   uint8_t saved_mode = 0;
+  dev_t saved_dev = 0;
+  ino_t saved_ino = 0;
+  int have_file_id = 0;
+  char *saved_pragmas = NULL;
+  size_t saved_pragmas_len = 0;
+  int pragmas_applied = 0;
+  int last_zero_busy = 0;
   uint8_t hdr[4];
 
   while (read_exact(hdr, 4)) {
@@ -1077,18 +1369,22 @@ int main(int argc, char **argv) {
         }
         memcpy(zpath, path, path_len);
         zpath[path_len] = '\0';
-        int rc = open_hardened(zpath, mode, &db);
+        int rc = open_with_identity(zpath, mode, &auth, &db, &uv_stmt,
+                                    &stmt_cache, &saved_dev, &saved_ino,
+                                    &have_file_id);
         if (rc != SQLITE_OK) {
           free(zpath);
           reply_err_msg(rc, "open failed");
           break;
         }
-        /* Remember the identity for RESET: pooled connections reopen the
-         * same path so an atomically renamed replacement file is picked
-         * up on the next checkout. */
+        /* Remember the identity for RESET/CHECKOUT: pooled connections check
+         * (st_dev, st_ino) so an atomically renamed replacement file is picked
+         * up on the next checkout without closing unchanged handles. */
         free(saved_path);
         saved_path = zpath;
         saved_mode = mode;
+        pragmas_applied = 0;
+        last_zero_busy = 0;
         reply_ok();
         break;
       }
@@ -1099,14 +1395,169 @@ int main(int argc, char **argv) {
           reply_err_msg(SQLITE_MISUSE, "RESET before OPEN");
           break;
         }
-        if (db) {
-          sqlite3_close_v2(db);
-          db = NULL;
-        }
-        int rc = open_hardened(saved_path, saved_mode, &db);
+        pragmas_applied = 0;
+        last_zero_busy = 0;
+        int rc = open_with_identity(saved_path, saved_mode, &auth, &db,
+                                    &uv_stmt, &stmt_cache, &saved_dev,
+                                    &saved_ino, &have_file_id);
         if (rc != SQLITE_OK) {
           reply_err_msg(rc, "reopen failed");
           break;
+        }
+        reply_ok();
+        break;
+      }
+      case OP_CHECKOUT: {
+        if (!saved_path) {
+          reply_err_msg(SQLITE_MISUSE, "CHECKOUT before OPEN");
+          break;
+        }
+        uint8_t zero_busy = get_u8(&c);
+        uint32_t build_version = get_u32(&c);
+        uint32_t pragmas_len = get_u32(&c);
+        const uint8_t *pragmas = get_bytes(&c, pragmas_len);
+        if (c.truncated || c.pos != c.len || zero_busy > 1) {
+          reply_err_msg(SQLITE_MISUSE, "bad CHECKOUT frame");
+          break;
+        }
+        if (pragmas_len > 0 && memchr(pragmas, '\0', pragmas_len) != NULL) {
+          reply_err_msg(SQLITE_MISUSE, "embedded NUL in pragmas");
+          break;
+        }
+
+        int is_mem = is_memory_path(saved_path);
+        struct stat st = {0};
+        if (!is_mem) {
+          if (lstat(saved_path, &st) != 0 || !S_ISREG(st.st_mode)) {
+            close_handle(&db, &uv_stmt, &stmt_cache);
+            have_file_id = 0;
+            pragmas_applied = 0;
+            last_zero_busy = 0;
+            reply_err_msg(SQLITE_CANTOPEN, "database file unavailable");
+            break;
+          }
+        }
+
+        int need_reopen = (!db) || (auth.wrote_temp != 0) ||
+                          (auth.changed_pragma != 0) ||
+                          (!is_mem && (!have_file_id || st.st_dev != saved_dev ||
+                                       st.st_ino != saved_ino));
+        if (need_reopen) {
+          pragmas_applied = 0;
+          last_zero_busy = 0;
+          int rc = open_with_identity(saved_path, saved_mode, &auth, &db,
+                                      &uv_stmt, &stmt_cache, &saved_dev,
+                                      &saved_ino, &have_file_id);
+          if (rc != SQLITE_OK) {
+            reply_err_msg(rc, "reopen failed");
+            break;
+          }
+        }
+
+        if (!sqlite3_get_autocommit(db)) {
+          char *rb_err = NULL;
+          int rc = sqlite3_exec(db, "ROLLBACK", NULL, NULL, &rb_err);
+          sqlite3_free(rb_err);
+          if (rc != SQLITE_OK) {
+            close_handle(&db, &uv_stmt, &stmt_cache);
+            have_file_id = 0;
+            pragmas_applied = 0;
+            reply_err_msg(rc, "rollback failed");
+            break;
+          }
+        }
+
+        int pragmas_differ =
+            (!pragmas_applied) || (last_zero_busy && !zero_busy) ||
+            (pragmas_len != saved_pragmas_len) ||
+            (pragmas_len > 0 &&
+             memcmp(pragmas, saved_pragmas, pragmas_len) != 0);
+        if (pragmas_differ) {
+          if (last_zero_busy && !zero_busy) {
+            /* Restore default busy_timeout before applying pool pragmas so a
+             * pool with empty pragmas recovers from try_with_connection. */
+            sqlite3_busy_timeout(db, 5000);
+          }
+          char *zprag = malloc(pragmas_len + 1);
+          if (!zprag) {
+            fputs("csqlite: out of memory\n", stderr);
+            free(payload);
+            return 1;
+          }
+          if (pragmas_len > 0) memcpy(zprag, pragmas, pragmas_len);
+          zprag[pragmas_len] = '\0';
+          char *errmsg = NULL;
+          auth.internal_pragma = 1;
+          int rc = sqlite3_exec(db, zprag, NULL, NULL, &errmsg);
+          auth.internal_pragma = 0;
+          if (rc != SQLITE_OK) {
+            int errcode = sqlite3_extended_errcode(db);
+            reply_err_msg(errcode, errmsg ? errmsg : "pragmas failed");
+            sqlite3_free(errmsg);
+            free(zprag);
+            break;
+          }
+          free(saved_pragmas);
+          saved_pragmas = zprag;
+          saved_pragmas_len = pragmas_len;
+          pragmas_applied = 1;
+          auth.changed_pragma = 0;
+          last_zero_busy = 0;
+        }
+
+        if (zero_busy) {
+          sqlite3_busy_timeout(db, 0);
+          last_zero_busy = 1;
+        }
+
+        if (!uv_stmt) {
+          auth.internal_pragma = 1;
+          int rc = sqlite3_prepare_v3(db, "PRAGMA user_version", -1,
+                                      SQLITE_PREPARE_PERSISTENT, &uv_stmt,
+                                      NULL);
+          auth.internal_pragma = 0;
+          if (rc != SQLITE_OK) {
+            reply_err_db(db);
+            break;
+          }
+        }
+        /* Guard sqlite3_step too: a concurrent schema bump can trigger an
+         * automatic re-prepare inside step, which invokes the authorizer. */
+        auth.internal_pragma = 1;
+        int uv_rc = sqlite3_step(uv_stmt);
+        auth.internal_pragma = 0;
+        if (uv_rc != SQLITE_ROW) {
+          int errcode = sqlite3_extended_errcode(db);
+          const char *msg = sqlite3_errmsg(db);
+          char *msg_copy = strdup(msg ? msg : "user_version failed");
+          sqlite3_reset(uv_stmt);
+          reply_err_msg(errcode, msg_copy ? msg_copy : "user_version failed");
+          free(msg_copy);
+          break;
+        }
+        sqlite3_int64 version = sqlite3_column_int64(uv_stmt, 0);
+        sqlite3_reset(uv_stmt);
+        if (version > (sqlite3_int64)build_version) {
+          char msg[128];
+          snprintf(msg, sizeof(msg),
+                   "database schema v%lld is newer than this build's v%u — "
+                   "refusing",
+                   (long long)version, (unsigned int)build_version);
+          reply_err_msg(0, msg);
+          break;
+        }
+        reply_ok();
+        break;
+      }
+      case OP_RELEASE: {
+        if (c.pos != c.len) {
+          reply_err_msg(SQLITE_MISUSE, "bad RELEASE frame");
+          break;
+        }
+        if (db && !sqlite3_get_autocommit(db)) {
+          char *rb_err = NULL;
+          sqlite3_exec(db, "ROLLBACK", NULL, NULL, &rb_err);
+          sqlite3_free(rb_err);
         }
         reply_ok();
         break;
@@ -1115,7 +1566,7 @@ int main(int argc, char **argv) {
         if (!db) {
           reply_err_msg(SQLITE_MISUSE, "no open database");
         } else {
-          handle_exec(db, &c);
+          handle_exec(db, &stmt_cache, &auth, &c);
         }
         break;
       case OP_SCRIPT: {
@@ -1123,6 +1574,7 @@ int main(int argc, char **argv) {
           reply_err_msg(SQLITE_MISUSE, "no open database");
           break;
         }
+        stmt_cache_clear(&stmt_cache);
         size_t sql_len = c.len - c.pos;
         const uint8_t *sql = get_bytes(&c, sql_len);
         /* Same guard OP_EXEC applies, for the same reason: sqlite3_exec
@@ -1150,15 +1602,18 @@ int main(int argc, char **argv) {
                         errmsg ? errmsg : "script failed");
           sqlite3_free(errmsg);
         } else {
-          reply_ok();
+          Buf b = {0};
+          put_u8(&b, RESP_OK);
+          put_u8(&b, sqlite3_get_autocommit(db) ? 0 : 1);
+          send_frame(&b);
+          free(b.data);
         }
         break;
       }
       case OP_CLOSE:
-        if (db) {
-          sqlite3_close_v2(db);
-          db = NULL;
-        }
+        close_handle(&db, &uv_stmt, &stmt_cache);
+        free(saved_path);
+        free(saved_pragmas);
         reply_ok();
         free(payload);
         return 0;
@@ -1169,6 +1624,8 @@ int main(int argc, char **argv) {
     free(payload);
   }
 
-  if (db) sqlite3_close_v2(db);
+  close_handle(&db, &uv_stmt, &stmt_cache);
+  free(saved_path);
+  free(saved_pragmas);
   return 0;
 }

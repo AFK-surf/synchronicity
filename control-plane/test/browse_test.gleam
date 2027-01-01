@@ -783,19 +783,90 @@ pub fn one_node_attached_twice_counts_once_test() {
 /// Reads are same-origin GETs with cookies and no CSRF token, so a hostile
 /// page can start one with an `img` tag. The cap is what bounds how many.
 pub fn one_user_may_not_open_unbounded_downloads_test() {
-  let name = process.new_name("cp_agents_cap_test")
+  let name = process.new_name("cp_agents_cap_test_" <> id.new())
   let assert Ok(started) = agent.start(name)
   let registry = started.data
-  let taken =
+  let leases =
     list.repeat(Nil, agent.streams_per_user())
-    |> list.map(fn(_) { agent.claim_stream(registry, "u1") })
-  assert list.all(taken, fn(ok) { ok })
-  assert !agent.claim_stream(registry, "u1")
+    |> list.map(fn(_) {
+      let assert Ok(lease) = agent.claim_stream(registry, "u1")
+      lease
+    })
+  let assert Error(Nil) = agent.claim_stream(registry, "u1")
   // The cap is per user, not global: one greedy tab does not stop everybody.
-  assert agent.claim_stream(registry, "u2")
-  // And a finished download gives its slot back.
-  agent.release_stream(registry, "u1")
-  assert agent.claim_stream(registry, "u1")
+  let assert Ok(other_lease) = agent.claim_stream(registry, "u2")
+  // Releasing one lease out of order — and even releasing it twice — drops
+  // only that lease, never another in-flight download of the same user.
+  let assert [first, ..] = leases
+  agent.release_stream(registry, first)
+  agent.release_stream(registry, first)
+  let assert Ok(replacement) = agent.claim_stream(registry, "u1")
+  let assert Error(Nil) = agent.claim_stream(registry, "u1")
+  agent.release_stream(registry, replacement)
+  agent.release_stream(registry, other_lease)
+}
+
+@external(erlang, "test_ffi", "suspend_proc")
+fn suspend_proc(pid: process.Pid) -> Nil
+
+@external(erlang, "test_ffi", "resume_proc")
+fn resume_proc(pid: process.Pid) -> Nil
+
+pub fn stream_slot_revokes_late_grant_and_reclaims_dead_owner_test() {
+  let name = process.new_name("cp_agents_leak_test_" <> id.new())
+  let assert Ok(started) = agent.start(name)
+  let registry = started.data
+  let cap = agent.streams_per_user()
+
+  // 1. Late-grant revocation: suspend the registry so claim_stream_within
+  // times out and enqueues ReleaseStream(slot_id). Once resumed, the registry
+  // processes ClaimStream followed by ReleaseStream in FIFO order: zero leak.
+  suspend_proc(started.pid)
+  let assert Error(Nil) = agent.claim_stream_within(registry, "u1", 20)
+  resume_proc(started.pid)
+
+  let leases =
+    list.repeat(Nil, cap)
+    |> list.map(fn(_) {
+      let assert Ok(lease) = agent.claim_stream(registry, "u1")
+      lease
+    })
+  let assert Error(Nil) = agent.claim_stream(registry, "u1")
+  list.each(leases, fn(lease) { agent.release_stream(registry, lease) })
+
+  // 2. Dead owner auto-reclamation: a process that crashes/gets killed while
+  // holding all slots releases them immediately via process.monitor.
+  let ready = process.new_subject()
+  let worker =
+    process.spawn_unlinked(fn() {
+      list.repeat(Nil, cap)
+      |> list.each(fn(_) {
+        let assert Ok(_) = agent.claim_stream(registry, "u1")
+        Nil
+      })
+      process.send(ready, Nil)
+      process.sleep(60_000)
+    })
+  let assert Ok(Nil) = process.receive(ready, 2000)
+  let assert Error(Nil) = agent.claim_stream(registry, "u1")
+
+  let mon = process.monitor(worker)
+  process.kill(worker)
+  let down =
+    process.new_selector()
+    |> process.select_specific_monitor(mon, fn(d) { d })
+    |> process.selector_receive(2000)
+  let assert Ok(_) = down
+
+  // Sync through the registry mailbox so it processes the monitor DOWN first.
+  let _ = agent.sessions_for(registry, "sync")
+  let reclaimed =
+    list.repeat(Nil, cap)
+    |> list.map(fn(_) {
+      let assert Ok(lease) = agent.claim_stream(registry, "u1")
+      lease
+    })
+  list.each(reclaimed, fn(lease) { agent.release_stream(registry, lease) })
 }
 
 fn txt_text(rd: BitArray) -> Result(String, Nil) {

@@ -3,7 +3,7 @@
 import api/auth_api.{type AuthContext, with_db}
 import api/common.{
   Admin, Member, Owner, audit, body_decoder, constraint_response, db_error,
-  ok_json, require_org, text_at, transaction, zone_mutation,
+  ok_json, require_org, text_at, transaction, zone_mutation_scoped,
 }
 import api/middleware.{error_json, now_unix, require_user}
 import api/reads.{type Reads}
@@ -140,12 +140,19 @@ pub fn delete_org(
     True ->
       with_db(ctx, fn(conn) {
         use org_id, _ <- require_org(conn, slug, who, Owner)
-        zone_mutation(conn, ctx, who, publish.Narrowing, fn() {
+        zone_mutation_scoped(conn, ctx, who, publish.Narrowing, fn() {
           // Foreign keys are ON, so children leave before parents. The two
           // IN-clauses on network_devices cover both halves of the join —
           // assignment is org-scoped in the API, but the delete should not
           // have to trust that.
           let work = {
+            use net_rows <- result.try(
+              sqlite.query(conn, "SELECT name FROM networks WHERE org_id = ?", [
+                Text(org_id),
+              ]),
+            )
+            let affected_nets =
+              list.map(net_rows, fn(row) { #(slug, text_at(row, 0)) })
             // The org's own credentials go first, before the networks a join
             // key names: nothing cascades them, and an API key outliving its
             // org would be a token that authenticates to a 404 forever.
@@ -254,11 +261,17 @@ pub fn delete_org(
                 #("slug", json.string(slug)),
               ]),
             )
-            sqlite.exec(conn, "DELETE FROM orgs WHERE id = ?", [Text(org_id)])
-            |> result.replace(Nil)
+            use _ <- result.try(
+              sqlite.exec(conn, "DELETE FROM orgs WHERE id = ?", [Text(org_id)]),
+            )
+            Ok(affected_nets)
           }
           case work {
-            Ok(Nil) -> Ok(json.object([#("deleted", json.string(slug))]))
+            Ok(affected_nets) ->
+              Ok(#(
+                json.object([#("deleted", json.string(slug))]),
+                publish.Networks(affected_nets),
+              ))
             Error(e) -> Error(constraint_response(e))
           }
         })

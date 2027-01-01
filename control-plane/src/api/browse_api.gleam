@@ -646,6 +646,30 @@ pub fn pick(
   }
 }
 
+/// Why a network download lookup failed on an open connection.
+pub type DownloadLookupError {
+  /// The caller cannot see or use the requested network.
+  DownloadDenied
+  /// The database could not answer the query.
+  DownloadDbError
+}
+
+/// Resolves the download/socket target on an already-borrowed connection so
+/// callers can share one consistent read snapshot and tell database failures
+/// apart from authorization or lookup refusals.
+pub fn for_download_conn(
+  conn: Connection,
+  who: Principal,
+  slug: String,
+  network: String,
+) -> Result(#(String, String, Bool, Bool), DownloadLookupError) {
+  case resolve(conn, slug, network, who, Member) {
+    Ok(net) -> Ok(#(net.org_id, net.network_id, net.enabled, net.hosted))
+    Error(resp) if resp.status >= 500 -> Error(DownloadDbError)
+    Error(_) -> Error(DownloadDenied)
+  }
+}
+
 /// The facts a download needs, resolved the same way every other route
 /// resolves them: the same RBAC, the same 404 for a network the caller cannot
 /// see, and the same connection handed back before anything slow happens.
@@ -660,10 +684,10 @@ pub fn for_download(
 ) -> Result(#(String, String, Bool, Bool), Nil) {
   case
     pool.with_connection(db, fn(conn) {
-      resolve(conn, slug, network, who, Member)
+      for_download_conn(conn, who, slug, network)
     })
   {
-    Ok(Ok(net)) -> Ok(#(net.org_id, net.network_id, net.enabled, net.hosted))
+    Ok(Ok(found)) -> Ok(found)
     _ -> Error(Nil)
   }
 }

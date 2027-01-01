@@ -14,8 +14,7 @@ import dns/name.{type Name}
 import dns/rdata
 import dns/wire.{type Query, Section}
 import gleam/bit_array
-
-import gleam/option.{None, Some}
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import store/sqlite.{type Connection, Blob, Int as VInt, Text}
 
@@ -37,37 +36,74 @@ type Stored {
   Stored(rrset_wire: BitArray, rrset_count: Int, rrsig_wire: BitArray)
 }
 
-/// Answers a query from the database. The result is transport-agnostic;
-/// UDP callers apply `fit_udp` afterwards. The connection comes reset
-/// from the pool — no transaction or statement state can linger.
-pub fn answer(conn: Connection, apex: Name, q: Query) -> BitArray {
-  let do_bit = case q.edns {
-    Some(wire.Edns(_, do_bit)) -> do_bit
-    None -> False
-  }
-  let additional = case q.edns {
-    Some(_) -> rdata.opt(advertised_udp_size, do_bit)
-    None -> wire.empty_section()
-  }
+/// Pure pre-DB validation: returns `Some(response)` for unsupported opcodes
+/// (`NOTIMP`), non-IN / ANY queries (`REFUSED`), or out-of-zone names
+/// (`REFUSED`) so the serving layer answers with zero database checkouts.
+pub fn preflight(apex: Name, q: Query) -> Option(BitArray) {
+  let additional = opt_additional(q)
   case
     q.opcode == 0,
     q.qclass == wire.class_in && q.qtype != 255,
     name.in_zone(q.qname, apex)
   {
-    False, _, _ -> refusal(q, rcode_notimp, additional)
-    _, False, _ -> refusal(q, rcode_refused, additional)
-    _, _, False -> refusal(q, rcode_refused, additional)
-    True, True, True -> {
-      // One read transaction per answer: WAL pins the zone version for
-      // the handful of lookups below.
-      let outcome =
-        sqlite.read_transaction(conn, fn(e) { e }, fn() {
-          in_zone_answer(conn, apex, q, do_bit, additional)
-        })
-      case outcome {
-        Ok(response) -> response
-        // Database unavailable or corrupt row: no answer beats a wrong
-        // or unsigned one.
+    False, _, _ -> Some(refusal(q, rcode_notimp, additional))
+    _, False, _ -> Some(refusal(q, rcode_refused, additional))
+    _, _, False -> Some(refusal(q, rcode_refused, additional))
+    True, True, True -> None
+  }
+}
+
+fn opt_additional(q: Query) -> wire.Section {
+  case q.edns {
+    Some(wire.Edns(_, do_bit)) -> rdata.opt(advertised_udp_size, do_bit)
+    None -> wire.empty_section()
+  }
+}
+
+/// Standard SERVFAIL preserving the decoded question and EDNS0 OPT record.
+pub fn servfail(q: Query) -> BitArray {
+  refusal(q, rcode_servfail, opt_additional(q))
+}
+
+/// Answers a query from the database. The result is transport-agnostic;
+/// UDP callers apply `fit_udp` afterwards.
+///
+/// Positive hits (`(qname, qtype)` present in `presigned_rrsets`) read both
+/// `rrset_wire` and `rrsig_wire` from a single row in one statement — atomic
+/// under WAL with no `BEGIN`/`COMMIT` round-trips. Only negative answers
+/// (NODATA / NXDOMAIN) open a read transaction and re-check `lookup` so SOA
+/// and NSEC proofs always come from one pinned snapshot.
+pub fn answer(conn: Connection, apex: Name, q: Query) -> BitArray {
+  case preflight(apex, q) {
+    Some(response) -> response
+    None -> {
+      let do_bit = case q.edns {
+        Some(wire.Edns(_, do_bit)) -> do_bit
+        None -> False
+      }
+      let additional = opt_additional(q)
+      let qname_str = name.to_string(q.qname)
+      case lookup(conn, qname_str, q.qtype) {
+        Ok(Some(stored)) ->
+          wire.encode_response(
+            q,
+            rcode_noerror,
+            True,
+            False,
+            with_sig(stored, do_bit),
+            wire.empty_section(),
+            additional,
+          )
+        Ok(None) -> {
+          let outcome =
+            sqlite.read_transaction(conn, fn(e) { e }, fn() {
+              in_zone_answer(conn, apex, q, do_bit, additional)
+            })
+          case outcome {
+            Ok(response) -> response
+            Error(_) -> refusal(q, rcode_servfail, additional)
+          }
+        }
         Error(_) -> refusal(q, rcode_servfail, additional)
       }
     }
