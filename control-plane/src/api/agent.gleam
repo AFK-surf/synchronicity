@@ -43,6 +43,9 @@ import util/id
 @external(erlang, "cp_crypto_ffi", "ed25519_verify_safe")
 fn ed25519_verify(message: BitArray, signature: BitArray, key: BitArray) -> Bool
 
+@external(erlang, "erlang", "unique_integer")
+fn unique_slot_id() -> Int
+
 /// The newest tunnel protocol version this build speaks.
 ///
 /// v2 added the delegations query, v3 the replication one, and v4 live space
@@ -150,14 +153,11 @@ const waiting_lease = 30
 /// Reads are same-origin GETs with cookies and need no CSRF token, so a
 /// hostile page can start one with an `img` tag. The cap is what stops it
 /// quietly draining an operator's upstream with a hundred of them.
-const stream_cap = 4
-
-/// How long a claimed stream slot may go unreleased before it is reclaimed.
 ///
-/// Every path through the relay releases its slot, so this only catches a
-/// relay process that died without running either of them — a bound on a leak
-/// rather than a mechanism anything relies on.
-const stream_lease = 3600
+/// Slots are bound to the owner process via `process.monitor` and released via
+/// `exception.defer`, so live long-running downloads are never evicted while
+/// crashed owners are reclaimed immediately.
+const stream_cap = 4
 
 // -- what an attached daemon is ---------------------------------------------
 
@@ -347,6 +347,16 @@ pub type Event {
 
 // -- the registry ------------------------------------------------------------
 
+/// A claimed download concurrency slot, released by its unique id so out-of-order
+/// or duplicate releases can never drop another in-flight download's lease.
+pub opaque type StreamLease {
+  StreamLease(id: Int)
+}
+
+type StreamSlot {
+  StreamSlot(id: Int, holder: String, monitor: process.Monitor)
+}
+
 /// What the registry is asked.
 pub type Msg {
   /// Mint a single-use nonce for an attach in progress.
@@ -367,17 +377,25 @@ pub type Msg {
   /// A live daemon's sources or replicas changed.
   UpdateSpaces(id: String, spaces: List(String))
   /// One user is opening a download; answered `False` at the cap.
-  ClaimStream(user_id: String, reply: Subject(Bool))
-  /// One user's download ended, however it ended.
-  ReleaseStream(user_id: String)
+  ClaimStream(
+    user_id: String,
+    slot_id: Int,
+    owner: process.Pid,
+    reply: Subject(Bool),
+  )
+  /// One download ended, however it ended.
+  ReleaseStream(slot_id: Int)
+  /// An owner process holding one or more stream slots exited.
+  StreamOwnerDown(process.Down)
 }
 
 type Registry {
   Registry(
     sessions: List(Session),
     nonces: List(#(String, Int)),
-    /// One entry per download in flight: whose it is, and when it started.
-    streams: List(#(String, Int)),
+    /// One entry per download in flight, keyed by unique slot id and monitored
+    /// on its owner process so crashes reclaim immediately.
+    streams: List(StreamSlot),
   )
 }
 
@@ -395,7 +413,16 @@ pub fn supervised(name: Name(Msg)) -> supervision.ChildSpecification(Nil) {
 pub fn start(
   name: Name(Msg),
 ) -> Result(actor.Started(Subject(Msg)), actor.StartError) {
-  actor.new(Registry([], [], []))
+  actor.new_with_initialiser(5000, fn(subject) {
+    let selector =
+      process.new_selector()
+      |> process.select(subject)
+      |> process.select_monitors(StreamOwnerDown)
+    actor.initialised(Registry([], [], []))
+    |> actor.selecting(selector)
+    |> actor.returning(subject)
+    |> Ok
+  })
   |> actor.on_message(handle_registry)
   |> actor.named(name)
   |> actor.start
@@ -474,37 +501,52 @@ fn handle_registry(state: Registry, message: Msg) -> actor.Next(Registry, Msg) {
           }),
         ),
       )
-    ClaimStream(user_id, reply) -> {
-      let held =
-        list.filter(state.streams, fn(pair) { pair.1 + stream_lease > now })
-      let mine = list.filter(held, fn(pair) { pair.0 == user_id })
+    ClaimStream(user_id, slot_id, owner, reply) -> {
+      let mine = list.filter(state.streams, fn(slot) { slot.holder == user_id })
       case list.length(mine) < stream_cap {
         True -> {
+          let monitor = process.monitor(owner)
+          let slot = StreamSlot(slot_id, user_id, monitor)
           process.send(reply, True)
-          actor.continue(Registry(..state, streams: [#(user_id, now), ..held]))
+          actor.continue(Registry(..state, streams: [slot, ..state.streams]))
         }
         False -> {
           process.send(reply, False)
-          actor.continue(Registry(..state, streams: held))
+          actor.continue(state)
         }
       }
     }
-    ReleaseStream(user_id) ->
+    ReleaseStream(slot_id) ->
       actor.continue(
-        Registry(..state, streams: release(state.streams, user_id)),
+        Registry(..state, streams: release_stream_slot(state.streams, slot_id)),
       )
+    StreamOwnerDown(process.ProcessDown(monitor, _, _)) ->
+      actor.continue(
+        Registry(
+          ..state,
+          streams: list.filter(state.streams, fn(slot) {
+            slot.monitor != monitor
+          }),
+        ),
+      )
+    StreamOwnerDown(_) -> actor.continue(state)
   }
 }
 
-/// Drops one of a user's slots, keeping their others.
-fn release(
-  streams: List(#(String, Int)),
-  user_id: String,
-) -> List(#(String, Int)) {
-  case list.split_while(streams, fn(pair) { pair.0 != user_id }) {
-    #(before, [_, ..after]) -> list.append(before, after)
-    #(all, []) -> all
-  }
+/// Drops the exact lease identified by `slot_id` and demonitors its owner.
+fn release_stream_slot(
+  streams: List(StreamSlot),
+  slot_id: Int,
+) -> List(StreamSlot) {
+  list.filter(streams, fn(slot) {
+    case slot.id == slot_id {
+      True -> {
+        process.demonitor_process(slot.monitor)
+        False
+      }
+      False -> True
+    }
+  })
 }
 
 fn live(nonces: List(#(String, Int)), now: Int) -> List(#(String, Int)) {
@@ -539,15 +581,40 @@ pub fn drop_key(registry: Subject(Msg), key_id: String) -> Nil {
 }
 
 /// Takes one of a user's download slots, or says the cap is reached.
-pub fn claim_stream(registry: Subject(Msg), user_id: String) -> Bool {
-  let reply = process.new_subject()
-  process.send(registry, ClaimStream(user_id, reply))
-  process.receive(reply, 2000) |> result.unwrap(False)
+pub fn claim_stream(
+  registry: Subject(Msg),
+  user_id: String,
+) -> Result(StreamLease, Nil) {
+  claim_stream_within(registry, user_id, 2000)
 }
 
-/// Gives one back. Every path out of a relay calls this.
-pub fn release_stream(registry: Subject(Msg), user_id: String) -> Nil {
-  process.send(registry, ReleaseStream(user_id))
+/// [`claim_stream`] with an explicit wait budget, exposed so tests can verify
+/// late-grant revocation on timeout without waiting two seconds.
+pub fn claim_stream_within(
+  registry: Subject(Msg),
+  user_id: String,
+  timeout_ms: Int,
+) -> Result(StreamLease, Nil) {
+  let slot_id = unique_slot_id()
+  let reply = process.new_subject()
+  process.send(registry, ClaimStream(user_id, slot_id, process.self(), reply))
+  case process.receive(reply, timeout_ms) {
+    Ok(True) -> Ok(StreamLease(slot_id))
+    Ok(False) -> Error(Nil)
+    Error(Nil) -> {
+      // A slow registry may still process ClaimStream after we timed out.
+      // Because Erlang preserves FIFO ordering between two processes, this
+      // ReleaseStream is guaranteed to arrive after ClaimStream and undo any
+      // late grant.
+      process.send(registry, ReleaseStream(slot_id))
+      Error(Nil)
+    }
+  }
+}
+
+/// Gives one claimed lease back. Safe to call multiple times or out of order.
+pub fn release_stream(registry: Subject(Msg), lease: StreamLease) -> Nil {
+  process.send(registry, ReleaseStream(lease.id))
 }
 
 /// How many downloads one user may have open at once.

@@ -8,7 +8,8 @@ import api/browse_api.{type Browse}
 import api/cloud_writer
 import api/common.{
   Admin, Member, audit, body_decoder, constraint_response, db_error,
-  find_customer_device, require_org, text_at, zone_mutation,
+  device_networks, find_customer_device, require_org, text_at, zone_mutation,
+  zone_mutation_scoped,
 }
 import api/middleware.{error_json, now_unix}
 import api/reads.{type Reads}
@@ -111,47 +112,55 @@ pub fn create_device(
     False, True, Ok(nk_bytes), True ->
       with_db(ctx, fn(conn) {
         use org_id, _ <- require_org(conn, slug, who, Member)
-        zone_mutation(conn, ctx, who, publish.Widening, fn() {
-          let device_id = id.new()
-          let work = {
-            use _ <- result.try(
-              sqlite.exec(
-                conn,
-                "INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?)",
-                [
-                  Text(device_id),
-                  Text(org_id),
-                  Text(label),
-                  sqlite.text_or_null(relay),
-                  sqlite.text_or_null(addr),
-                  Text(who.user_id),
-                  VInt(now_unix()),
-                ],
-              ),
-            )
-            use _ <- result.try(
-              sqlite.exec(
-                conn,
-                "INSERT INTO device_keys VALUES (?, ?, ?, ?, 'active', ?, NULL)",
-                [
-                  Text(id.new()),
-                  Text(device_id),
-                  Text(nk),
-                  Blob(nk_bytes),
-                  VInt(now_unix()),
-                ],
-              ),
-            )
-            audit(conn, who, org_id, "device.create", [
-              #("label", json.string(label)),
-              #("nk", json.string(nk)),
-            ])
-          }
-          case work {
-            Ok(Nil) -> Ok(json.object([#("device_id", json.string(device_id))]))
-            Error(e) -> Error(constraint_response(e))
-          }
-        })
+        zone_mutation(
+          conn,
+          ctx,
+          who,
+          publish.Widening,
+          publish.Networks([]),
+          fn() {
+            let device_id = id.new()
+            let work = {
+              use _ <- result.try(
+                sqlite.exec(
+                  conn,
+                  "INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?)",
+                  [
+                    Text(device_id),
+                    Text(org_id),
+                    Text(label),
+                    sqlite.text_or_null(relay),
+                    sqlite.text_or_null(addr),
+                    Text(who.user_id),
+                    VInt(now_unix()),
+                  ],
+                ),
+              )
+              use _ <- result.try(
+                sqlite.exec(
+                  conn,
+                  "INSERT INTO device_keys VALUES (?, ?, ?, ?, 'active', ?, NULL)",
+                  [
+                    Text(id.new()),
+                    Text(device_id),
+                    Text(nk),
+                    Blob(nk_bytes),
+                    VInt(now_unix()),
+                  ],
+                ),
+              )
+              audit(conn, who, org_id, "device.create", [
+                #("label", json.string(label)),
+                #("nk", json.string(nk)),
+              ])
+            }
+            case work {
+              Ok(Nil) ->
+                Ok(json.object([#("device_id", json.string(device_id))]))
+              Error(e) -> Error(constraint_response(e))
+            }
+          },
+        )
       })
   }
 }
@@ -178,25 +187,32 @@ pub fn patch_device(
         case find_customer_device(conn, org_id, device_id) {
           Error(refusal) -> refusal
           Ok(_) ->
-            zone_mutation(conn, ctx, who, publish.Widening, fn() {
-              let update =
-                sqlite.exec(
-                  conn,
-                  "UPDATE devices SET relay = ?, addr = ? WHERE id = ?",
-                  [
-                    sqlite.text_or_null(relay),
-                    sqlite.text_or_null(addr),
-                    Text(device_id),
-                  ],
+            zone_mutation_scoped(conn, ctx, who, publish.Widening, fn() {
+              let work = {
+                use nets <- result.try(device_networks(conn, device_id))
+                use _ <- result.try(
+                  sqlite.exec(
+                    conn,
+                    "UPDATE devices SET relay = ?, addr = ? WHERE id = ?",
+                    [
+                      sqlite.text_or_null(relay),
+                      sqlite.text_or_null(addr),
+                      Text(device_id),
+                    ],
+                  ),
                 )
-              case update {
-                Ok(_) -> {
-                  let _ =
-                    audit(conn, who, org_id, "device.update", [
-                      #("device", json.string(device_id)),
-                    ])
-                  Ok(json.object([#("device_id", json.string(device_id))]))
-                }
+                let _ =
+                  audit(conn, who, org_id, "device.update", [
+                    #("device", json.string(device_id)),
+                  ])
+                Ok(nets)
+              }
+              case work {
+                Ok(nets) ->
+                  Ok(#(
+                    json.object([#("device_id", json.string(device_id))]),
+                    publish.Networks(nets),
+                  ))
                 Error(e) -> Error(constraint_response(e))
               }
             })
@@ -216,8 +232,9 @@ pub fn delete_device(
     case find_customer_device(conn, org_id, device_id) {
       Error(refusal) -> refusal
       Ok(label) ->
-        zone_mutation(conn, ctx, who, publish.Narrowing, fn() {
+        zone_mutation_scoped(conn, ctx, who, publish.Narrowing, fn() {
           let work = {
+            use nets <- result.try(device_networks(conn, device_id))
             use _ <- result.try(
               sqlite.exec(
                 conn,
@@ -235,12 +252,19 @@ pub fn delete_device(
                 Text(device_id),
               ]),
             )
-            audit(conn, who, org_id, "device.delete", [
-              #("label", json.string(label)),
-            ])
+            use _ <- result.try(
+              audit(conn, who, org_id, "device.delete", [
+                #("label", json.string(label)),
+              ]),
+            )
+            Ok(nets)
           }
           case work {
-            Ok(Nil) -> Ok(json.object([#("deleted", json.string(label))]))
+            Ok(nets) ->
+              Ok(#(
+                json.object([#("deleted", json.string(label))]),
+                publish.Networks(nets),
+              ))
             Error(e) -> Error(constraint_response(e))
           }
         })
@@ -287,8 +311,9 @@ pub fn add_key(
                   "a rotation window is already open — retire the old key first",
                 )
               Ok(_) ->
-                zone_mutation(conn, ctx, who, publish.Widening, fn() {
+                zone_mutation_scoped(conn, ctx, who, publish.Widening, fn() {
                   let work = {
+                    use nets <- result.try(device_networks(conn, device_id))
                     use _ <- result.try(
                       sqlite.exec(
                         conn,
@@ -310,14 +335,20 @@ pub fn add_key(
                         ],
                       ),
                     )
-                    audit(conn, who, org_id, "device.key.add", [
-                      #("device", json.string(device_id)),
-                      #("nk", json.string(nk)),
-                    ])
+                    use _ <- result.try(
+                      audit(conn, who, org_id, "device.key.add", [
+                        #("device", json.string(device_id)),
+                        #("nk", json.string(nk)),
+                      ]),
+                    )
+                    Ok(nets)
                   }
                   case work {
-                    Ok(Nil) ->
-                      Ok(json.object([#("rotation_open", json.bool(True))]))
+                    Ok(nets) ->
+                      Ok(#(
+                        json.object([#("rotation_open", json.bool(True))]),
+                        publish.Networks(nets),
+                      ))
                     Error(e) -> Error(constraint_response(e))
                   }
                 })
@@ -396,22 +427,32 @@ fn key_state_change(
     case find_customer_device(conn, org_id, device_id) {
       Error(refusal) -> refusal
       Ok(_) ->
-        zone_mutation(conn, ctx, who, publish.Narrowing, fn() {
-          let update =
-            sqlite.exec(
-              conn,
-              "UPDATE device_keys SET state = 'revoked', retired_at = ?
-               WHERE id = ? AND device_id = ? AND " <> condition,
-              [VInt(now_unix()), Text(key_id), Text(device_id)],
-            )
-          case update {
-            Ok(sqlite.Done(1, _)) -> {
-              let _ =
-                audit(conn, who, org_id, action, [#("key", json.string(key_id))])
-              Ok(json.object([#(done_field, json.string(key_id))]))
-            }
-            Ok(_) -> Error(no_qualifying_key(change))
+        zone_mutation_scoped(conn, ctx, who, publish.Narrowing, fn() {
+          case device_networks(conn, device_id) {
             Error(e) -> Error(constraint_response(e))
+            Ok(nets) -> {
+              let update =
+                sqlite.exec(
+                  conn,
+                  "UPDATE device_keys SET state = 'revoked', retired_at = ?
+                   WHERE id = ? AND device_id = ? AND " <> condition,
+                  [VInt(now_unix()), Text(key_id), Text(device_id)],
+                )
+              case update {
+                Ok(sqlite.Done(1, _)) -> {
+                  let _ =
+                    audit(conn, who, org_id, action, [
+                      #("key", json.string(key_id)),
+                    ])
+                  Ok(#(
+                    json.object([#(done_field, json.string(key_id))]),
+                    publish.Networks(nets),
+                  ))
+                }
+                Ok(_) -> Error(no_qualifying_key(change))
+                Error(e) -> Error(constraint_response(e))
+              }
+            }
           }
         })
     }

@@ -1,9 +1,17 @@
 import exception
 import fixtures.{ready_db, tmp_db}
 import gleam/erlang/process
+import gleam/int
+import gleam/list
 import store/db
 import store/pool
-import store/sqlite.{Int as VInt}
+import store/sqlite.{Int as VInt, Text}
+
+@external(erlang, "test_ffi", "rename")
+fn rename_file(from: String, to: String) -> Nil
+
+@external(erlang, "test_ffi", "port_has_os_pid")
+fn port_has_os_pid(os_pid: Int) -> Bool
 
 pub fn abandoned_checkout_does_not_block_other_borrowers_test() {
   let path = tmp_db()
@@ -284,6 +292,7 @@ pub fn pool_unregister_and_same_name_restart_does_not_panic_or_cross_generations
     pool.supervised(name, path, sqlite.ReadWrite, db.primary_pragmas, 1)
   let assert Ok(started1) = child1.start()
   process.unlink(started1.pid)
+  use <- exception.defer(fn() { process.kill(started1.pid) })
   let handle = started1.data
 
   // Hold a connection from generation 1 while generation 1 dies and generation
@@ -434,4 +443,286 @@ pub fn cancelled_try_checkout_wakes_queued_blocking_waiter_immediately_test() {
   let assert Ok(#(Ok(Ok([[VInt(1)]])), elapsed_ms)) =
     process.receive(waiter_done, 2000)
   assert elapsed_ms < 1000
+}
+
+pub fn checkout_reapplies_pragmas_after_borrower_mutates_pragma_test() {
+  let path = tmp_db()
+  ready_db(path)
+  let assert Ok(p) = db.start_primary_pool(path, 1)
+  // First borrower disables foreign_keys.
+  let assert Ok(_) =
+    pool.with_connection(p, fn(conn) {
+      let assert Ok(_) = sqlite.exec(conn, "PRAGMA foreign_keys = OFF", [])
+      assert sqlite.query(conn, "PRAGMA foreign_keys", []) == Ok([[VInt(0)]])
+    })
+  // Second borrower on the same warm worker must see foreign_keys restored.
+  let assert Ok(rows) =
+    pool.with_connection(p, fn(conn) {
+      sqlite.query(conn, "PRAGMA foreign_keys", [])
+    })
+  assert rows == Ok([[VInt(1)]])
+}
+
+pub fn checkout_rejects_in_place_newer_user_version_test() {
+  let path = tmp_db()
+  ready_db(path)
+  let assert Ok(p) = db.start_read_pool(path, 1)
+  // Warm the read worker on the current inode.
+  assert pool.with_connection(p, fn(conn) { sqlite.query(conn, "SELECT 1", []) })
+    == Ok(Ok([[VInt(1)]]))
+  // Bump user_version in place (same inode) via a separate writer.
+  let assert Ok(writer) = db.open_primary(path)
+  let assert Ok(_) = sqlite.exec(writer, "PRAGMA user_version = 999", [])
+  sqlite.close(writer)
+  // Next checkout on the warm worker must refuse the newer schema.
+  let assert Error(sqlite.Sqlite(0, _)) =
+    pool.with_connection(p, fn(conn) { sqlite.query(conn, "SELECT 1", []) })
+}
+
+pub fn checkout_hot_path_reuses_worker_and_stmt_cache_test() {
+  let path = tmp_db()
+  ready_db(path)
+  let assert Ok(p) = db.start_read_pool(path, 1)
+  let assert Ok(#(pid1, r1)) =
+    pool.with_connection(p, fn(conn) {
+      let pid = sqlite.os_pid(conn)
+      let res = sqlite.query(conn, "SELECT ? + 10", [VInt(7)])
+      #(pid, res)
+    })
+  let assert Ok(#(pid2, r2)) =
+    pool.with_connection(p, fn(conn) {
+      let pid = sqlite.os_pid(conn)
+      let res = sqlite.query(conn, "SELECT ? + 10", [VInt(35)])
+      #(pid, res)
+    })
+  assert pid1 > 0
+  assert pid1 == pid2
+  assert r1 == Ok([[VInt(17)]])
+  assert r2 == Ok([[VInt(45)]])
+}
+
+pub fn stmt_cache_select_star_tracks_alter_table_add_column_test() {
+  let path = tmp_db()
+  ready_db(path)
+  let assert Ok(p) = db.start_primary_pool(path, 1)
+  let assert Ok(Ok(_)) =
+    pool.with_connection(p, fn(conn) {
+      sqlite.script(
+        conn,
+        "CREATE TABLE t_cols (a INT); INSERT INTO t_cols VALUES (1);",
+      )
+    })
+  // Warm statement cache with `SELECT *`.
+  let assert Ok(Ok(before)) =
+    pool.with_connection(p, fn(conn) {
+      sqlite.query(conn, "SELECT * FROM t_cols", [])
+    })
+  assert before == [[VInt(1)]]
+
+  // Add a column on a separate connection so the warm worker's cached stmt
+  // must re-prepare during `sqlite3_step` before reading column metadata.
+  let assert Ok(other) = db.open_primary(path)
+  let assert Ok(_) =
+    sqlite.exec(other, "ALTER TABLE t_cols ADD COLUMN b TEXT DEFAULT 'hi'", [])
+  sqlite.close(other)
+
+  let assert Ok(Ok(after)) =
+    pool.with_connection(p, fn(conn) {
+      sqlite.query(conn, "SELECT * FROM t_cols", [])
+    })
+  assert after == [[VInt(1), Text("hi")]]
+}
+
+pub fn read_only_dangling_begin_rolled_back_on_return_and_clean_read_stays_autocommit_test() {
+  let path = tmp_db()
+  ready_db(path)
+  let assert Ok(w) = db.open_primary(path)
+  let assert Ok(_) =
+    sqlite.script(w, "CREATE TABLE t_ro (v INT); INSERT INTO t_ro VALUES (1);")
+  sqlite.close(w)
+
+  let assert Ok(p) = db.start_read_pool(path, 1)
+  // Normal single-statement read leaves `in_tx == False` (0 extra release IPC).
+  let assert Ok(clean_in_tx) =
+    pool.with_connection(p, fn(conn) {
+      let assert Ok([[VInt(1)]]) = sqlite.query(conn, "SELECT v FROM t_ro", [])
+      sqlite.in_tx(conn)
+    })
+  assert clean_in_tx == False
+
+  // Borrower opens a bare BEGIN and returns without COMMIT/ROLLBACK.
+  let assert Ok(dirty_in_tx) =
+    pool.with_connection(p, fn(conn) {
+      let assert Ok(_) = sqlite.exec(conn, "BEGIN", [])
+      let assert Ok([[VInt(1)]]) = sqlite.query(conn, "SELECT v FROM t_ro", [])
+      sqlite.in_tx(conn)
+    })
+  assert dirty_in_tx == True
+
+  // Update the table from a writer; the read pool must have rolled back the
+  // dangling read transaction on return so the next borrower sees v=2 and can
+  // start its own BEGIN cleanly.
+  let assert Ok(w2) = db.open_primary(path)
+  let assert Ok(_) = sqlite.exec(w2, "UPDATE t_ro SET v = 2", [])
+  sqlite.close(w2)
+
+  let assert Ok(res) =
+    pool.with_connection(p, fn(conn) {
+      let assert False = sqlite.in_tx(conn)
+      let assert Ok(_) = sqlite.exec(conn, "BEGIN", [])
+      let assert Ok([[VInt(2)]]) = sqlite.query(conn, "SELECT v FROM t_ro", [])
+      let assert Ok(_) = sqlite.exec(conn, "COMMIT", [])
+      sqlite.in_tx(conn)
+    })
+  assert res == False
+}
+
+pub fn empty_pragmas_pool_restores_busy_timeout_after_try_checkout_test() {
+  let path = tmp_db()
+  ready_db(path)
+  let assert Ok(p) = pool.start(path, sqlite.ReadWrite, "", 1)
+  // try_with_connection sets busy_timeout = 0.
+  let assert Ok(Ok([[VInt(0)]])) =
+    pool.try_with_connection(p, fn(conn) {
+      sqlite.query(conn, "PRAGMA busy_timeout", [])
+    })
+  // Next normal with_connection must restore busy_timeout = 5000 even though
+  // the pool's pragmas string is empty.
+  let assert Ok(Ok([[VInt(5000)]])) =
+    pool.with_connection(p, fn(conn) {
+      sqlite.query(conn, "PRAGMA busy_timeout", [])
+    })
+}
+
+fn write_gen_db(path: String, gen: Int) -> Nil {
+  ready_db(path)
+  let assert Ok(c) = db.open_primary(path)
+  let assert Ok(_) =
+    sqlite.script(
+      c,
+      "CREATE TABLE gen (n INT); INSERT INTO gen VALUES ("
+        <> int.to_string(gen)
+        <> "); PRAGMA wal_checkpoint(TRUNCATE);",
+    )
+  sqlite.close(c)
+}
+
+pub fn open_and_checkout_atomic_rename_never_sticks_on_stale_inode_test() {
+  let path = tmp_db()
+  write_gen_db(path, 0)
+  // Pre-build 20 distinct snapshot files on fresh inodes in the same dir.
+  let gens = [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16,
+    17,
+    18,
+    19,
+    20,
+  ]
+  let stages =
+    list.map(gens, fn(g) {
+      let stage = path <> ".stage-" <> int.to_string(g)
+      write_gen_db(stage, g)
+      #(g, stage)
+    })
+
+  let assert Ok(p) = db.start_read_pool(path, 1)
+  let assert Ok(Ok([[VInt(0)]])) =
+    pool.with_connection(p, fn(conn) {
+      sqlite.query(conn, "SELECT n FROM gen", [])
+    })
+
+  let done = process.new_subject()
+  let renamer =
+    process.spawn_unlinked(fn() {
+      list.each(stages, fn(pair) {
+        let #(_, stage) = pair
+        rename_file(stage, path)
+        process.sleep(2)
+      })
+      process.send(done, Nil)
+    })
+  use <- exception.defer(fn() { process.kill(renamer) })
+
+  // Concurrently open fresh RO connections (OP_OPEN) and check out from the
+  // warm pool (OP_CHECKOUT) while atomic renames are in flight.
+  list.each(gens, fn(_) {
+    let _ =
+      pool.with_connection(p, fn(conn) {
+        sqlite.query(conn, "SELECT n FROM gen", [])
+      })
+    case sqlite.open(path, sqlite.ReadOnly) {
+      Ok(c) -> {
+        let _ = sqlite.query(c, "SELECT n FROM gen", [])
+        sqlite.close(c)
+      }
+      Error(_) -> Nil
+    }
+  })
+
+  let assert Ok(Nil) = process.receive(done, 5000)
+  // Once renames settle at gen=20, the warm pool MUST see 20 immediately
+  // (never stuck on an earlier inode due to an OP_OPEN/OP_CHECKOUT lstat race).
+  let assert Ok(Ok([[VInt(20)]])) =
+    pool.with_connection(p, fn(conn) {
+      sqlite.query(conn, "SELECT n FROM gen", [])
+    })
+}
+
+fn wait_until(attempts: Int, pred: fn() -> Bool) -> Bool {
+  case pred() {
+    True -> True
+    False if attempts <= 0 -> False
+    False -> {
+      process.sleep(20)
+      wait_until(attempts - 1, pred)
+    }
+  }
+}
+
+pub fn unsupervised_pool_stops_and_reaps_csqlite_when_owner_exits_test() {
+  let path = tmp_db()
+  ready_db(path)
+  let info = process.new_subject()
+  let owner =
+    process.spawn_unlinked(fn() {
+      let assert Ok(p) =
+        pool.start(path, sqlite.ReadWrite, db.primary_pragmas, 1)
+      let assert Ok(os_pid) =
+        pool.with_connection(p, fn(conn) {
+          let assert Ok([[VInt(1)]]) = sqlite.query(conn, "SELECT 1", [])
+          sqlite.os_pid(conn)
+        })
+      process.send(info, #(p, os_pid))
+    })
+  let mon = process.monitor(owner)
+  let assert Ok(#(p, os_pid)) = process.receive(info, 2000)
+  assert os_pid > 0
+
+  let down =
+    process.new_selector()
+    |> process.select_specific_monitor(mon, fn(_) { Nil })
+  let assert Ok(Nil) = process.selector_receive(down, within: 2000)
+
+  // Once the owner process exits normally, the unsupervised pool must stop
+  // and reap its csqlite worker process so test runs do not accumulate fds.
+  assert wait_until(100, fn() { !port_has_os_pid(os_pid) })
+  assert wait_until(100, fn() {
+    pool.with_connection(p, fn(conn) { sqlite.query(conn, "SELECT 1", []) })
+    == Error(sqlite.ConnectionClosed)
+  })
 }

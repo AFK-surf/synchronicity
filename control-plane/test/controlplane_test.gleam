@@ -1,5 +1,6 @@
-import gleeunit
+@external(erlang, "test_ffi", "run_isolated_tests")
+fn run_isolated_tests() -> Nil
 
 pub fn main() {
-  gleeunit.main()
+  run_isolated_tests()
 }

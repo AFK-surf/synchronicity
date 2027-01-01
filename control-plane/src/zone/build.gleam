@@ -7,9 +7,11 @@ import dns/name.{type Name}
 import dns/rdata
 import dns/wire
 import dnssec/keys
+import gleam/bit_array
 import gleam/dict
 import gleam/int
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/order
 import gleam/result
 import gleam/string
@@ -40,6 +42,12 @@ pub type Rrset {
   Rrset(owner: Name, rtype: Int, ttl: Int, rdatas: List(BitArray))
 }
 
+/// Upper bound on an owner's signed RRset wire size (rrset_wire + rrsig_wire).
+/// Leaves headroom below the 65,535-byte 16-bit TCP DNS length prefix for the
+/// header, question, and EDNS0 OPT record so responses can never truncate or
+/// desync TCP framing.
+pub const max_signed_rrset_wire_bytes = 65_000
+
 pub type BuildError {
   NoNameservers
   OwnerOutsideZone(String)
@@ -63,10 +71,24 @@ pub type BuildError {
   /// able to break their network's membership answer at all, nor to push a
   /// record past a provider's TXT size limit, which wedges the reconciler.
   InvalidHint(String)
+  /// The signed RRset wire payload would exceed the TCP DNS framing ceiling.
+  RecordTooLarge(owner: String, bytes: Int)
 }
 
 /// All RRsets for the zone, NSEC chain included, ready to sign.
+/// Does not reject legacy oversized networks so boot, resign, and narrowing
+/// deletes can always proceed; widening paths pass `enforce_size_budget = True`
+/// via `build_with_budget` or `build_network_txt`.
 pub fn build(input: ZoneInput) -> Result(List(Rrset), BuildError) {
+  build_with_budget(input, False)
+}
+
+/// Variant of `build` that optionally enforces `max_signed_rrset_wire_bytes`
+/// on every membership TXT RRset (used by widening full-zone emissions).
+pub fn build_with_budget(
+  input: ZoneInput,
+  enforce_size_budget: Bool,
+) -> Result(List(Rrset), BuildError) {
   let apex = input.meta.apex
   use Nil <- result.try(validate(input))
   use first_ns <- result.try(case input.ns_hosts {
@@ -109,12 +131,9 @@ pub fn build(input: ZoneInput) -> Result(List(Rrset), BuildError) {
 
   use glue <- result.try(glue_rrsets(input, apex))
 
-  let txt =
-    list.map(input.txt_names, fn(txt_name) {
-      Rrset(
-        txt_name.owner,
-        wire.type_txt,
-        ttl_data,
+  use txt <- result.try(
+    list.try_map(input.txt_names, fn(txt_name) {
+      let rdatas =
         list.map(txt_name.members, fn(m) {
           rdata.txt(rdata.sync1_text(
             m.label,
@@ -123,18 +142,20 @@ pub fn build(input: ZoneInput) -> Result(List(Rrset), BuildError) {
             m.addr,
             name.to_string(apex),
           ))
-        }),
-      )
-    })
+        })
+      use Nil <- result.try(case enforce_size_budget {
+        True -> check_rrset_wire_budget(txt_name.owner, apex, rdatas)
+        False -> Ok(Nil)
+      })
+      Ok(Rrset(txt_name.owner, wire.type_txt, ttl_data, rdatas))
+    }),
+  )
 
   // The declaration is unconditional: this service is a synchronicity
   // control plane for this apex, and the record is how the apex says so. A
   // zone that stopped publishing it would have every entry it ever logged
   // stop verifying, so there is no state in which omitting it is right.
-  let transparency =
-    Rrset([rdata.transparency_label, ..apex], wire.type_txt, ttl_rekor, [
-      rdata.txt(rdata.transparency_text),
-    ])
+  let transparency = transparency_rrset(apex)
 
   // Conditional, unlike the declaration above: a deployment that does not
   // offer cloud attach has no endpoint to name, and the name simply does not
@@ -163,21 +184,31 @@ pub fn build(input: ZoneInput) -> Result(List(Rrset), BuildError) {
       browse,
       glue,
       txt,
-      rekor_rrsets(input, apex),
+      build_rekor_rrsets(input.rekor_proofs, apex),
     ])
   Ok(list.append(data, nsec_chain(data)))
+}
+
+/// The unconditional `_synchronicity-transparency.<apex>` declaration RRset.
+pub fn transparency_rrset(apex: Name) -> Rrset {
+  Rrset([rdata.transparency_label, ..apex], wire.type_txt, ttl_rekor, [
+    rdata.txt(rdata.transparency_text),
+  ])
 }
 
 /// The zone-key transparency records (docs/REKOR-ZONE-KEY.md §3): one TXT
 /// record per proof, at the apex, under `_synchronicity-rekor`. They are
 /// signed like every other RRset and re-signed on every publish. A zone with
 /// no proofs simply has no such owner name.
-fn rekor_rrsets(input: ZoneInput, apex: Name) -> List(Rrset) {
+pub fn build_rekor_rrsets(
+  rekor_proofs: List(#(Int, String)),
+  apex: Name,
+) -> List(Rrset) {
   // One RRset per part, at the part's own owner name. A proof is far bigger
   // than one record, and bigger than what a managed provider will hold at a
   // single name, so the parts spread out; part 1 sits at the base name
   // because it is the only one a client can compute before reading anything.
-  input.rekor_proofs
+  rekor_proofs
   |> list.group(fn(pair) { pair.0 })
   |> dict.to_list
   |> list.sort(fn(a, b) { int.compare(a.0, b.0) })
@@ -254,6 +285,68 @@ fn glue_rrsets(
     )
   })
   |> result.map(list.flatten)
+}
+
+/// Validates and builds one network's membership TXT RRset for point
+/// incremental publishing, enforcing the exact same owner-shape and member
+/// invariants as full-zone `build`, and enforcing `max_signed_rrset_wire_bytes`
+/// when `enforce_size_budget` is `True` (widening mutations).
+pub fn build_network_txt(
+  apex: Name,
+  owner: Name,
+  members: List(model.Member),
+  enforce_size_budget: Bool,
+) -> Result(Option(Rrset), BuildError) {
+  case name.in_zone(owner, apex), membership_owner_shape(owner, apex) {
+    False, _ -> Error(OwnerOutsideZone(name.to_string(owner)))
+    _, False -> Error(InvalidLabel(name.to_string(owner)))
+    True, True -> {
+      use Nil <- result.try(validate_members(members))
+      case members {
+        [] -> Ok(None)
+        _ -> {
+          let rdatas =
+            list.map(members, fn(m) {
+              rdata.txt(rdata.sync1_text(
+                m.label,
+                m.nk_z32,
+                m.relay,
+                m.addr,
+                name.to_string(apex),
+              ))
+            })
+          use Nil <- result.try(case enforce_size_budget {
+            True -> check_rrset_wire_budget(owner, apex, rdatas)
+            False -> Ok(Nil)
+          })
+          Ok(Some(Rrset(owner, wire.type_txt, ttl_data, rdatas)))
+        }
+      }
+    }
+  }
+}
+
+/// Checks that `rrset_wire + rrsig_wire` fits inside `max_signed_rrset_wire_bytes`
+/// so TCP responses can never overflow the 16-bit DNS length prefix.
+pub fn check_rrset_wire_budget(
+  owner: Name,
+  apex: Name,
+  rdatas: List(BitArray),
+) -> Result(Nil, BuildError) {
+  let owner_len = bit_array.byte_size(name.encode(owner))
+  let apex_len = bit_array.byte_size(name.encode(apex))
+  // RRSIG RR wire size: owner + 10-byte RR header + 18-byte RRSIG fixed header
+  // + signer name + 64-byte raw P-256 signature.
+  let rrsig_bytes = owner_len + apex_len + 92
+  let rrset_bytes =
+    list.fold(rdatas, 0, fn(total, rd) {
+      total + owner_len + 10 + bit_array.byte_size(rd)
+    })
+  let total = rrset_bytes + rrsig_bytes
+  case total > max_signed_rrset_wire_bytes {
+    True -> Error(RecordTooLarge(name.to_string(owner), total))
+    False -> Ok(Nil)
+  }
 }
 
 /// Re-checks every product invariant the API layer enforces. Exported so

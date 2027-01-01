@@ -7,6 +7,7 @@ import api/agent
 import api/cloud_writer
 import gleam/bit_array
 import gleam/erlang/process
+import gleam/list
 import util/id
 
 /// A write proof and a browse proof over the same URL and nonce differ, so
@@ -32,21 +33,89 @@ pub fn the_write_attach_url_is_derived_not_configured_test() {
 }
 
 /// One credential may hold a bounded number of writes open, and a released
-/// slot is a slot again.
+/// slot is a slot again. Duplicate or out-of-order releases only free their
+/// own lease.
 pub fn write_slots_are_capped_per_credential_test() {
   let name = process.new_name("cp_writers_slots_" <> id.new())
   let assert Ok(_) = cloud_writer.start(name)
   let registry = process.named_subject(name)
   let cap = cloud_writer.writes_per_user()
-  let claimed =
-    list_range(cap)
-    |> count(fn(_) { cloud_writer.claim_slot(registry, "key:a") })
-  assert claimed == cap
-  assert cloud_writer.claim_slot(registry, "key:a") == False
+  let leases =
+    list.repeat(Nil, cap)
+    |> list.map(fn(_) {
+      let assert Ok(lease) = cloud_writer.claim_slot(registry, "key:a")
+      lease
+    })
+  let assert Error(Nil) = cloud_writer.claim_slot(registry, "key:a")
   // Another credential is not spending this one's budget.
-  assert cloud_writer.claim_slot(registry, "key:b") == True
-  cloud_writer.release_slot(registry, "key:a")
-  assert cloud_writer.claim_slot(registry, "key:a") == True
+  let assert Ok(other) = cloud_writer.claim_slot(registry, "key:b")
+  let assert [first, ..] = leases
+  // Releasing the same lease twice drops only that one lease, never a sibling.
+  cloud_writer.release_slot(registry, first)
+  cloud_writer.release_slot(registry, first)
+  let assert Ok(replacement) = cloud_writer.claim_slot(registry, "key:a")
+  let assert Error(Nil) = cloud_writer.claim_slot(registry, "key:a")
+  cloud_writer.release_slot(registry, replacement)
+  cloud_writer.release_slot(registry, other)
+}
+
+@external(erlang, "test_ffi", "suspend_proc")
+fn suspend_proc(pid: process.Pid) -> Nil
+
+@external(erlang, "test_ffi", "resume_proc")
+fn resume_proc(pid: process.Pid) -> Nil
+
+pub fn write_slot_revokes_late_grant_and_reclaims_dead_owner_test() {
+  let name = process.new_name("cp_writers_leak_" <> id.new())
+  let assert Ok(started) = cloud_writer.start(name)
+  let registry = process.named_subject(name)
+  let cap = cloud_writer.writes_per_user()
+
+  // 1. Late-grant revocation on timeout.
+  suspend_proc(started.pid)
+  let assert Error(Nil) = cloud_writer.claim_slot_within(registry, "key:a", 20)
+  resume_proc(started.pid)
+
+  let leases =
+    list.repeat(Nil, cap)
+    |> list.map(fn(_) {
+      let assert Ok(lease) = cloud_writer.claim_slot(registry, "key:a")
+      lease
+    })
+  let assert Error(Nil) = cloud_writer.claim_slot(registry, "key:a")
+  list.each(leases, fn(lease) { cloud_writer.release_slot(registry, lease) })
+
+  // 2. Dead owner auto-reclamation via process.monitor.
+  let ready = process.new_subject()
+  let worker =
+    process.spawn_unlinked(fn() {
+      list.repeat(Nil, cap)
+      |> list.each(fn(_) {
+        let assert Ok(_) = cloud_writer.claim_slot(registry, "key:a")
+        Nil
+      })
+      process.send(ready, Nil)
+      process.sleep(60_000)
+    })
+  let assert Ok(Nil) = process.receive(ready, 2000)
+  let assert Error(Nil) = cloud_writer.claim_slot(registry, "key:a")
+
+  let mon = process.monitor(worker)
+  process.kill(worker)
+  let down =
+    process.new_selector()
+    |> process.select_specific_monitor(mon, fn(d) { d })
+    |> process.selector_receive(2000)
+  let assert Ok(_) = down
+
+  let _ = cloud_writer.sessions_for(registry, "sync")
+  let reclaimed =
+    list.repeat(Nil, cap)
+    |> list.map(fn(_) {
+      let assert Ok(lease) = cloud_writer.claim_slot(registry, "key:a")
+      lease
+    })
+  list.each(reclaimed, fn(lease) { cloud_writer.release_slot(registry, lease) })
 }
 
 /// A write goes to the session serving slot 1, the only slot v1 hosts.
@@ -97,24 +166,3 @@ fn int_to_string(n: Int) -> String
 
 @external(erlang, "erlang", "length")
 fn length(list: List(a)) -> Int
-
-@external(erlang, "lists", "seq")
-fn seq(from: Int, to: Int) -> List(Int)
-
-fn list_range(n: Int) -> List(Int) {
-  case n {
-    0 -> []
-    _ -> seq(1, n)
-  }
-}
-
-fn count(items: List(a), keep: fn(a) -> Bool) -> Int {
-  case items {
-    [] -> 0
-    [first, ..rest] ->
-      case keep(first) {
-        True -> 1 + count(rest, keep)
-        False -> count(rest, keep)
-      }
-  }
-}

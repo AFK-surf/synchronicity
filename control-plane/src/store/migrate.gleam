@@ -62,8 +62,22 @@ fn apply(conn: Connection, sql: String, to: Int) -> Result(Int, MigrateError) {
 }
 
 fn migrations() -> List(String) {
-  [v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17]
+  [
+    v1, v2, v3, v4, v5, v6, v7, v8, v9, v10, v11, v12, v13, v14, v15, v16, v17,
+    v18,
+  ]
 }
+
+/// V18:
+/// 1. Index `presigned_rrsets(sig_expires_at)` so health probes, resign
+///    threshold checks, clock-rollback detection, and incremental expiry
+///    resigns run in O(1) / O(d log R) instead of scanning the presigned table.
+/// 2. Reverse covering index `network_devices(device_id, network_id)` so
+///    device-level mutations resolve all affected networks in O(log N).
+const v18 = "
+CREATE INDEX IF NOT EXISTS presigned_by_expiry ON presigned_rrsets (sig_expires_at);
+CREATE INDEX IF NOT EXISTS network_devices_by_device ON network_devices (device_id, network_id);
+"
 
 /// V17: the Workspace map is scoped by Comma environment. One control plane
 /// serves several Comma environments, each with its own provisioning secret,
@@ -629,6 +643,8 @@ CREATE TABLE network_devices (
   added_at   INTEGER NOT NULL,
   PRIMARY KEY (network_id, device_id)
 );
+CREATE INDEX IF NOT EXISTS network_devices_by_device
+  ON network_devices (device_id, network_id);
 CREATE TRIGGER network_devices_unique_label
   BEFORE INSERT ON network_devices
   WHEN EXISTS (

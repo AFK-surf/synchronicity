@@ -2,14 +2,11 @@
 //// one process per connection, spoken to over a length-framed stdio
 //// protocol. A database fault kills the port process, never the VM.
 ////
-//// A `Connection` must be used from the process that owns it — the port
-//// delivers replies to its owning process only. Sharing happens by
-//// ownership transfer (`give`/`take`): `store/pool` hands whole
-//// connections to borrowers this way, so call sites keep this direct
-//// interface with no per-statement message copying.
+//// Each OS port is held by a fixed lightweight Erlang worker process so
+//// pooled connections are lent to borrowers directly without port
+//// ownership transfer.
 
 import gleam/bit_array
-import gleam/erlang/process
 import gleam/list
 import gleam/option
 import gleam/result
@@ -48,8 +45,14 @@ fn ffi_close(port: Port) -> Nil
 @external(erlang, "cp_port_ffi", "os_pid")
 fn ffi_os_pid(port: Port) -> Int
 
+@external(erlang, "cp_port_ffi", "set_in_tx")
+fn ffi_set_in_tx(port: Port, in_tx: Bool) -> Nil
+
+@external(erlang, "cp_port_ffi", "in_tx")
+fn ffi_in_tx(port: Port) -> Bool
+
 pub opaque type Connection {
-  Connection(port: Port)
+  Connection(port: Port, read_only: Bool)
 }
 
 pub type Mode {
@@ -113,7 +116,7 @@ pub fn open(path: String, mode: Mode) -> Result(Connection, Error) {
     port_open(exe, [dirname(path)]),
     SpawnFailed,
   ))
-  let conn = Connection(port)
+  let conn = Connection(port, mode == ReadOnly)
   let mode_byte = case mode {
     ReadOnly -> 0
     ReadWrite -> 1
@@ -148,7 +151,19 @@ pub fn exec(
     param_bits:bits,
   >>
   use resp <- result.try(rpc(conn, payload))
-  decode_outcome(resp)
+  case decode_outcome(resp) {
+    Ok(#(outcome, tx)) -> {
+      ffi_set_in_tx(conn.port, tx)
+      Ok(outcome)
+    }
+    Error(Sqlite(_, _) as e) -> {
+      // Conservative: a SQL error inside an open transaction leaves the
+      // transaction open, so mark dirty to ensure pool release rolls back.
+      ffi_set_in_tx(conn.port, True)
+      Error(e)
+    }
+    Error(e) -> Error(e)
+  }
 }
 
 /// Runs a multi-statement script (no parameters, no result rows).
@@ -161,8 +176,18 @@ pub fn exec(
 pub fn script(conn: Connection, sql: String) -> Result(Nil, Error) {
   use resp <- result.try(rpc(conn, <<0x04, sql:utf8>>))
   case resp {
-    <<0x81>> -> Ok(Nil)
-    other -> Error(expect_error(other))
+    <<0x81, tx:int-size(8)>> -> {
+      ffi_set_in_tx(conn.port, tx != 0)
+      Ok(Nil)
+    }
+    other -> {
+      let err = expect_error(other)
+      case err {
+        Sqlite(_, _) -> ffi_set_in_tx(conn.port, True)
+        _ -> Nil
+      }
+      Error(err)
+    }
   }
 }
 
@@ -266,29 +291,86 @@ pub fn os_pid(conn: Connection) -> Int {
 pub fn reset(conn: Connection) -> Result(Nil, Error) {
   use resp <- result.try(rpc(conn, <<0x05>>))
   case resp {
-    <<0x81>> -> Ok(Nil)
+    <<0x81>> -> {
+      ffi_set_in_tx(conn.port, False)
+      Ok(Nil)
+    }
     other -> Error(expect_error(other))
   }
 }
 
-@external(erlang, "cp_port_ffi", "give")
-fn ffi_give(port: Port, to: process.Pid) -> Result(Nil, Nil)
+/// Fast pooled checkout in a single RPC: verifies the file identity
+/// `(st_dev, st_ino)` via `lstat`, reopens only if the file was replaced or
+/// a previous borrower wrote to `temp` or mutated a PRAGMA, rolls back any
+/// stray transaction, re-applies `pragmas` only when needed, applies
+/// `busy_timeout = 0` when requested, and enforces
+/// `PRAGMA user_version <= build_version`.
+pub fn checkout(
+  conn: Connection,
+  pragmas: String,
+  zero_busy_timeout: Bool,
+  build_version: Int,
+) -> Result(Nil, Error) {
+  let zero_byte = case zero_busy_timeout {
+    True -> 1
+    False -> 0
+  }
+  let prag_bits = <<pragmas:utf8>>
+  let payload = <<
+    0x06,
+    zero_byte:int-size(8),
+    build_version:int-size(32),
+    bit_array.byte_size(prag_bits):int-size(32),
+    prag_bits:bits,
+  >>
+  use resp <- result.try(rpc(conn, payload))
+  case resp {
+    <<0x81>> -> {
+      ffi_set_in_tx(conn.port, False)
+      Ok(Nil)
+    }
+    other -> Error(expect_error(other))
+  }
+}
 
-@external(erlang, "cp_port_ffi", "take")
-fn ffi_take(port: Port) -> Nil
+/// Releases a pooled connection: zero-IPC for read-only connections on normal
+/// return when autocommit is clean; sends OP_RELEASE to roll back if a
+/// read-only caller left an explicit transaction open or on any read-write
+/// connection.
+pub fn release(conn: Connection) -> Nil {
+  case conn.read_only && !ffi_in_tx(conn.port) {
+    True -> Nil
+    False -> force_release(conn)
+  }
+}
+
+/// Unconditionally sends OP_RELEASE to roll back any open transaction
+/// (used on read-write returns, dirty read-only returns, and crash cleanup).
+pub fn force_release(conn: Connection) -> Nil {
+  let _ = rpc(conn, <<0x07>>)
+  ffi_set_in_tx(conn.port, False)
+  Nil
+}
+
+pub fn is_read_only(conn: Connection) -> Bool {
+  conn.read_only
+}
+
+/// Whether the last statement left this connection inside an uncommitted
+/// transaction (lock-free atomic read, zero IPC).
+pub fn in_tx(conn: Connection) -> Bool {
+  ffi_in_tx(conn.port)
+}
 
 @external(erlang, "cp_port_ffi", "kill")
 fn ffi_kill(port: Port) -> Nil
 
-/// Transfers ownership of the connection to another process (pooling).
-/// Only the current owner may give; the receiver must `take` before use.
-pub fn give(conn: Connection, to: process.Pid) -> Result(Nil, Nil) {
-  ffi_give(conn.port, to)
-}
+@external(erlang, "cp_port_ffi", "is_alive")
+fn ffi_is_alive(port: Port) -> Bool
 
-/// Completes an ownership transfer on the receiving side.
-pub fn take(conn: Connection) -> Nil {
-  ffi_take(conn.port)
+/// Whether the port's owner worker process is still alive.
+pub fn is_alive(conn: Connection) -> Bool {
+  ffi_is_alive(conn.port)
 }
 
 /// Force-closes a connection from any process — for reclaiming workers
@@ -319,16 +401,20 @@ fn encode_value(value: Value) -> BitArray {
   }
 }
 
-fn decode_outcome(resp: BitArray) -> Result(Outcome, Error) {
+fn decode_outcome(resp: BitArray) -> Result(#(Outcome, Bool), Error) {
   case resp {
-    <<0x82, changes:int-signed-size(64), rowid:int-signed-size(64)>> ->
-      Ok(Done(changes, rowid))
+    <<
+      0x82,
+      changes:int-signed-size(64),
+      rowid:int-signed-size(64),
+      tx:int-size(8),
+    >> -> Ok(#(Done(changes, rowid), tx != 0))
     <<0x83, ncols:int-size(16), rest:bits>> -> {
       use #(columns, rest) <- result.try(decode_columns(rest, ncols, []))
       case rest {
         <<nrows:int-size(32), rest:bits>> -> {
-          use rows <- result.try(decode_rows(rest, nrows, ncols, []))
-          Ok(Rows(columns, rows))
+          use #(rows, tx) <- result.try(decode_rows(rest, nrows, ncols, []))
+          Ok(#(Rows(columns, rows), tx))
         }
         _ -> Error(Protocol)
       }
@@ -372,11 +458,11 @@ fn decode_rows(
   remaining: Int,
   ncols: Int,
   acc: List(List(Value)),
-) -> Result(List(List(Value)), Error) {
+) -> Result(#(List(List(Value)), Bool), Error) {
   case remaining {
     0 ->
       case bits {
-        <<>> -> Ok(list.reverse(acc))
+        <<tx:int-size(8)>> -> Ok(#(list.reverse(acc), tx != 0))
         _ -> Error(Protocol)
       }
     _ -> {

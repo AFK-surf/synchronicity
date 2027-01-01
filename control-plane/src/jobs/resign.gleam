@@ -70,8 +70,9 @@ pub fn run_once(db_path: String, csk: Csk) -> Nil {
       let due =
         sqlite.query(
           conn,
-          "SELECT min(p.sig_expires_at) - m.sig_refresh_before
-           FROM presigned_rrsets p, zone_meta m",
+          "SELECT (SELECT min(sig_expires_at) FROM presigned_rrsets)
+                  - m.sig_refresh_before
+           FROM zone_meta m WHERE m.id = 1",
           [],
         )
       case due {

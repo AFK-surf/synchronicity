@@ -7,6 +7,7 @@
 
 import dns/name.{type Name}
 import dns/rdata
+import dns/wire
 import dnssec/keys.{type Csk}
 import dnssec/sign
 import gleam/bit_array
@@ -14,6 +15,7 @@ import gleam/crypto
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
+import gleam/option.{type Option, None, Some}
 import gleam/result
 import gleam/string
 import rekor/gate
@@ -59,6 +61,17 @@ pub type Change {
   /// re-sign renewing the RRSIGs over it, so the one thing a gap must never do
   /// — keep a revoked key resolvable — is exactly what refusing would do.
   Narrowing
+}
+
+/// What portion of the zone a mutation may have changed.
+///
+/// Product handlers pass `Networks(targets)` with the exact `(org_slug,
+/// network_name)` pairs touched by their transaction so publishing stays
+/// O(|targets| log R) instead of scanning all networks. Callers that change
+/// zone-wide inputs (boot, NS hosts, key rollover) use `FullZone`.
+pub type Scope {
+  FullZone
+  Networks(List(#(String, String)))
 }
 
 /// A signed RRset ready to store and serve.
@@ -107,16 +120,35 @@ pub fn sign_rrsets(
 /// Publishes the zone: serial+1, rebuild, re-sign, replace. Runs in its
 /// own transaction; call `publish_in_tx` instead when a product mutation
 /// already holds one. Returns the new serial.
+/// Does not enforce the widening RRset wire-size budget so `rekor-publish`
+/// and operational full republishes never fail on legacy oversized networks.
 pub fn publish(
   conn: Connection,
   csk: Csk,
   now: Int,
   actor: String,
 ) -> Result(Int, PublishError) {
-  sqlite.transaction(conn, Db, fn() { emit(conn, csk, now, actor, True, False) })
+  sqlite.transaction(conn, Db, fn() {
+    emit(conn, csk, now, actor, True, False, False)
+  })
 }
 
-/// Re-emits the zone unchanged because its signatures are aging out.
+/// Full ungated zone emission used at primary boot (NS hosts, endpoints, or
+/// empty `presigned_rrsets` require a complete rebuild).
+pub fn publish_boot(
+  conn: Connection,
+  csk: Csk,
+  now: Int,
+  actor: String,
+) -> Result(Int, PublishError) {
+  sqlite.transaction(conn, Db, fn() {
+    emit(conn, csk, now, actor, False, False, False)
+  })
+}
+
+/// Re-signs records entering the refresh window, in O(d log R) via
+/// `presigned_by_expiry`. Falls back to a full rebuild if the zone is not yet
+/// populated, the signing key changed, or the wall clock stepped backwards.
 ///
 /// Ungated, and the reason is that a re-sign says nothing new. It emits the
 /// same records clients have already been accepting, with fresh RRSIG windows;
@@ -136,9 +168,7 @@ pub fn publish_resign(
   now: Int,
   actor: String,
 ) -> Result(Int, PublishError) {
-  sqlite.transaction(conn, Db, fn() {
-    emit(conn, csk, now, actor, False, False)
-  })
+  sqlite.transaction(conn, Db, fn() { emit_resign_in_tx(conn, csk, now, actor) })
 }
 
 /// The publish body, for callers that already opened the transaction.
@@ -150,17 +180,28 @@ pub fn publish_in_tx(
   actor: String,
   change: Change,
 ) -> Result(Int, PublishError) {
-  emit(
-    conn,
-    csk,
-    now,
-    actor,
-    case change {
-      Widening -> True
-      Narrowing -> False
-    },
-    True,
-  )
+  publish_scoped_in_tx(conn, csk, now, actor, change, FullZone)
+}
+
+/// Scoped in-transaction publish: when `scope` is `Networks(targets)`, only
+/// those membership owners, their NSEC neighbors, and the apex SOA are
+/// touched in O(|targets| log R).
+pub fn publish_scoped_in_tx(
+  conn: Connection,
+  csk: Csk,
+  now: Int,
+  actor: String,
+  change: Change,
+  scope: Scope,
+) -> Result(Int, PublishError) {
+  let gated = case change {
+    Widening -> True
+    Narrowing -> False
+  }
+  case scope {
+    FullZone -> emit(conn, csk, now, actor, gated, True, gated)
+    Networks(targets) -> emit_networks(conn, csk, now, actor, gated, targets)
+  }
 }
 
 type ExistingRrset {
@@ -176,7 +217,8 @@ type ExistingRrset {
 /// The publish body proper. `gated` says whether the transparency gate
 /// applies to this emission; `incremental` reuses unchanged, fresh,
 /// matching-key signatures in `presigned_rrsets` instead of re-signing and
-/// rewriting the entire zone table.
+/// rewriting the entire zone table; `enforce_size_budget` applies the 65,000-byte
+/// TCP response ceiling (enabled only on widening mutations).
 fn emit(
   conn: Connection,
   csk: Csk,
@@ -184,6 +226,7 @@ fn emit(
   actor: String,
   gated: Bool,
   incremental: Bool,
+  enforce_size_budget: Bool,
 ) -> Result(Int, PublishError) {
   use _ <- result.try(exec(
     conn,
@@ -210,7 +253,10 @@ fn emit(
         }
       })
   })
-  use rrsets <- result.try(build.build(input) |> result.map_error(Build))
+  use rrsets <- result.try(
+    build.build_with_budget(input, enforce_size_budget)
+    |> result.map_error(Build),
+  )
   let sorted_rrsets = build.sort_rrsets(rrsets)
   let inception = now - meta.sig_inception_skew
   let expiration = now + meta.sig_validity
@@ -294,25 +340,14 @@ fn emit(
       }
   })
 
-  use _ <- result.try(
-    sqlite.exec(
-      conn,
-      "INSERT INTO audit_log (at, actor, org_id, action, detail)
-       VALUES (?, ?, NULL, 'zone.publish', ?)",
-      [
-        VInt(now),
-        Text(actor),
-        Text(
-          "{\"serial\":"
-          <> int.to_string(meta.soa_serial)
-          <> ",\"rrsets\":"
-          <> int.to_string(list.length(sorted_rrsets))
-          <> "}",
-        ),
-      ],
-    )
-    |> result.map_error(Db),
-  )
+  use Nil <- result.try(write_audit(
+    conn,
+    now,
+    actor,
+    meta.soa_serial,
+    list.length(sorted_rrsets),
+    "full",
+  ))
   Ok(meta.soa_serial)
 }
 
@@ -343,6 +378,857 @@ fn emit_full(
     meta.soa_serial,
     now,
   )
+}
+
+/// Full rebuild fallback inside an already-bumped transaction (never bumps
+/// `soa_serial` a second time).
+fn emit_full_after_bump(
+  conn: Connection,
+  csk: Csk,
+  now: Int,
+  actor: String,
+) -> Result(Int, PublishError) {
+  use input <- result.try(model.read(conn) |> result.map_error(Model))
+  let meta = input.meta
+  use rrsets <- result.try(build.build(input) |> result.map_error(Build))
+  let sorted_rrsets = build.sort_rrsets(rrsets)
+  let inception = now - meta.sig_inception_skew
+  let expiration = now + meta.sig_validity
+  use Nil <- result.try(emit_full(
+    conn,
+    sorted_rrsets,
+    csk,
+    meta,
+    inception,
+    expiration,
+    now,
+  ))
+  use Nil <- result.try(write_audit(
+    conn,
+    now,
+    actor,
+    meta.soa_serial,
+    list.length(sorted_rrsets),
+    "full",
+  ))
+  Ok(meta.soa_serial)
+}
+
+fn check_key_and_gate(
+  conn: Connection,
+  csk: Csk,
+  meta: model.ZoneMeta,
+  gated: Bool,
+) -> Result(Nil, PublishError) {
+  use Nil <- result.try(case meta.dnskey_public == csk.public {
+    True -> Ok(Nil)
+    False -> Error(KeyMismatch)
+  })
+  case gated {
+    False -> Ok(Nil)
+    True ->
+      gate.check(
+        conn,
+        meta.key_tag,
+        crypto.hash(crypto.Sha256, keys.dnskey_rdata(csk)),
+      )
+      |> result.map_error(fn(e) {
+        case e {
+          gate.NoRecord(key_tag) -> NoRekorRecord(key_tag)
+          gate.Db(error) -> Db(error)
+        }
+      })
+  }
+}
+
+/// Checks in O(log R) whether the existing presigned table is populated,
+/// signed by the current key, has no future-dated rows (clock step-back),
+/// and matches the current transparency & Rekor proof records (self-healing
+/// a crash between `rekor-publish` writing `rekor_records` and publishing).
+fn can_update_incrementally(
+  conn: Connection,
+  meta: model.ZoneMeta,
+  now: Int,
+) -> Result(Bool, PublishError) {
+  let apex_str = name.to_string(meta.apex)
+  use existing_soa <- result.try(load_existing_one(
+    conn,
+    apex_str,
+    wire.type_soa,
+  ))
+  case existing_soa {
+    None -> Ok(False)
+    Some(soa) -> {
+      let key_ok =
+        rrsig_key_tag_matches(soa.rrsig_wire, meta.apex, meta.key_tag)
+      let window_ok = meta.sig_validity > meta.sig_refresh_before
+      case key_ok && window_ok && soa.signed_at <= now {
+        False -> Ok(False)
+        True -> {
+          use rows <- result.try(
+            sqlite.query(
+              conn,
+              "SELECT max(sig_expires_at) FROM presigned_rrsets",
+              [],
+            )
+            |> result.map_error(Db),
+          )
+          case rows {
+            [[VInt(max_exp)]] if max_exp <= now + meta.sig_validity ->
+              transparency_and_rekor_in_sync(conn, meta)
+            _ -> Ok(False)
+          }
+        }
+      }
+    }
+  }
+}
+
+/// Verifies `_synchronicity-transparency.<apex>` and all
+/// `_synchronicity-rekor*` TXT rows in `presigned_rrsets` match `rekor_records`
+/// in O(log R) via PK lookups/range scans. Any mismatch forces a full rebuild
+/// in the same transaction so an interrupted `rekor-publish` self-heals.
+fn transparency_and_rekor_in_sync(
+  conn: Connection,
+  meta: model.ZoneMeta,
+) -> Result(Bool, PublishError) {
+  let transparency = build.transparency_rrset(meta.apex)
+  let transparency_owner = name.to_string(transparency.owner)
+  use existing_trans <- result.try(load_existing_one(
+    conn,
+    transparency_owner,
+    wire.type_txt,
+  ))
+  let trans_ok = case existing_trans {
+    Some(prev) ->
+      prev.ttl == transparency.ttl
+      && prev.rrset_wire == rrset_wire_of(transparency)
+    None -> False
+  }
+  case trans_ok {
+    False -> Ok(False)
+    True -> {
+      use proofs <- result.try(
+        model.read_rekor_proofs_for_meta(conn, meta) |> result.map_error(Model),
+      )
+      let expected =
+        build.build_rekor_rrsets(proofs, meta.apex)
+        |> list.map(fn(r) {
+          #(name.to_string(r.owner), r.ttl, rrset_wire_of(r))
+        })
+        |> list.sort(fn(a, b) { string.compare(a.0, b.0) })
+      let apex_str = name.to_string(meta.apex)
+      let low = build.rekor_label <> "-"
+      let high = build.rekor_label <> "." <> apex_str
+      use rows <- result.try(
+        sqlite.query(
+          conn,
+          "SELECT name, ttl, rrset_wire FROM presigned_rrsets
+           WHERE name >= ? AND name <= ? AND rtype = ?
+           ORDER BY name ASC",
+          [Text(low), Text(high), VInt(wire.type_txt)],
+        )
+        |> result.map_error(Db),
+      )
+      use actual <- result.try(
+        list.try_map(rows, fn(row) {
+          case row {
+            [Text(owner), VInt(ttl), Blob(rrset_wire)] ->
+              Ok(#(owner, ttl, rrset_wire))
+            _ -> Error(Db(sqlite.Protocol))
+          }
+        }),
+      )
+      Ok(actual == expected)
+    }
+  }
+}
+
+fn rrset_wire_of(rrset: Rrset) -> BitArray {
+  rrset.rdatas
+  |> list.sort(bit_array.compare)
+  |> list.map(fn(rd) { rdata.rr(rrset.owner, rrset.rtype, rrset.ttl, rd) })
+  |> bit_array.concat
+}
+
+/// O(|targets| log R) point incremental publish for membership mutations.
+fn emit_networks(
+  conn: Connection,
+  csk: Csk,
+  now: Int,
+  actor: String,
+  gated: Bool,
+  targets: List(#(String, String)),
+) -> Result(Int, PublishError) {
+  use _ <- result.try(exec(
+    conn,
+    "UPDATE zone_meta SET soa_serial = soa_serial + 1 WHERE id = 1",
+  ))
+  use meta <- result.try(model.read_meta(conn) |> result.map_error(Model))
+  use Nil <- result.try(check_key_and_gate(conn, csk, meta, gated))
+
+  // Normalize target org slugs / network names to lowercase so DNS owner
+  // names and SQLite BINARY comparisons cannot disagree, and validate the
+  // widened targets' wire budget even when falling back to a full rebuild.
+  let unique_targets =
+    targets
+    |> list.map(fn(pair) {
+      #(string.lowercase(pair.0), string.lowercase(pair.1))
+    })
+    |> list.unique
+  // 1. Validate & build each target network's desired TXT RRset.
+  use built_targets <- result.try(
+    list.try_map(unique_targets, fn(pair) {
+      let #(slug, network) = pair
+      use owner <- result.try(
+        model.network_owner(meta.apex, slug, network)
+        |> result.map_error(Model),
+      )
+      use members <- result.try(
+        model.read_network_members(conn, slug, network)
+        |> result.map_error(Model),
+      )
+      use maybe_rrset <- result.try(
+        build.build_network_txt(meta.apex, owner, members, gated)
+        |> result.map_error(Build),
+      )
+      Ok(#(owner, maybe_rrset))
+    }),
+  )
+
+  use can_inc <- result.try(can_update_incrementally(conn, meta, now))
+  case can_inc {
+    False -> emit_full_after_bump(conn, csk, now, actor)
+    True -> {
+      use first_ns <- result.try(
+        model.read_first_ns(conn, meta.apex)
+        |> result.map_error(Model)
+        |> result.try(fn(opt) {
+          case opt {
+            Some(ns) -> Ok(ns)
+            None -> Error(Build(build.NoNameservers))
+          }
+        }),
+      )
+
+      // 2. Before mutating presigned_rrsets, find each target's predecessor
+      //    in the current NSEC ring using presigned_by_sort_key (O(log R)).
+      use old_preds <- result.try(
+        list.try_map(built_targets, fn(entry) {
+          let #(owner, _) = entry
+          find_prev_owner(conn, name.sort_key(owner))
+        }),
+      )
+
+      let inception = now - meta.sig_inception_skew
+      let expiration = now + meta.sig_validity
+      let refresh_horizon = now + meta.sig_refresh_before
+
+      // 3. Apply point TXT upserts / deletes for target owners.
+      use #(txt_writes_rev, txt_deletes_rev) <- result.try(
+        list.try_fold(built_targets, #([], []), fn(acc, entry) {
+          let #(writes, deletes) = acc
+          let #(owner, maybe_rrset) = entry
+          let owner_str = name.to_string(owner)
+          case maybe_rrset {
+            None -> Ok(#(writes, [#(owner_str, wire.type_txt), ..deletes]))
+            Some(rrset) -> {
+              use existing <- result.try(load_existing_one(
+                conn,
+                owner_str,
+                wire.type_txt,
+              ))
+              case
+                sign_if_needed(
+                  rrset,
+                  existing,
+                  csk,
+                  meta,
+                  inception,
+                  expiration,
+                  refresh_horizon,
+                  now,
+                )
+              {
+                None -> Ok(#(writes, deletes))
+                Some(signed) -> Ok(#([signed, ..writes], deletes))
+              }
+            }
+          }
+        }),
+      )
+      let txt_writes = list.reverse(txt_writes_rev)
+      use Nil <- result.try(write_signed_batches(
+        conn,
+        "INSERT OR REPLACE INTO presigned_rrsets VALUES ",
+        txt_writes,
+        expiration,
+        meta.soa_serial,
+        now,
+      ))
+      use Nil <- result.try(delete_stale_rrsets(conn, txt_deletes_rev))
+
+      // 4. Reconcile NSEC records for C = unique(T ∪ P).
+      let candidates =
+        list.append(
+          list.map(built_targets, fn(e) { e.0 }),
+          list.filter_map(old_preds, option.to_result(_, Nil)),
+        )
+        |> list.unique
+      use #(nsec_writes_rev, nsec_deletes_rev) <- result.try(
+        list.try_fold(candidates, #([], []), fn(acc, owner) {
+          let #(writes, deletes) = acc
+          let owner_str = name.to_string(owner)
+          use rtypes <- result.try(owner_non_nsec_types(conn, owner_str))
+          case rtypes {
+            [] -> Ok(#(writes, [#(owner_str, wire.type_nsec), ..deletes]))
+            _ -> {
+              use next_owner <- result.try(find_next_owner(
+                conn,
+                name.sort_key(owner),
+                meta.apex,
+              ))
+              let types = [wire.type_rrsig, wire.type_nsec, ..rtypes]
+              let nsec_rr =
+                build.Rrset(owner, wire.type_nsec, build.ttl_data, [
+                  rdata.nsec(next_owner, types),
+                ])
+              use existing <- result.try(load_existing_one(
+                conn,
+                owner_str,
+                wire.type_nsec,
+              ))
+              case
+                sign_if_needed(
+                  nsec_rr,
+                  existing,
+                  csk,
+                  meta,
+                  inception,
+                  expiration,
+                  refresh_horizon,
+                  now,
+                )
+              {
+                None -> Ok(#(writes, deletes))
+                Some(signed) -> Ok(#([signed, ..writes], deletes))
+              }
+            }
+          }
+        }),
+      )
+      let nsec_writes = list.reverse(nsec_writes_rev)
+      use Nil <- result.try(write_signed_batches(
+        conn,
+        "INSERT OR REPLACE INTO presigned_rrsets VALUES ",
+        nsec_writes,
+        expiration,
+        meta.soa_serial,
+        now,
+      ))
+      use Nil <- result.try(delete_stale_rrsets(conn, nsec_deletes_rev))
+
+      // 5. Update and sign the 1 apex SOA record.
+      let soa_signed =
+        sign_one_rrset(
+          build_soa(meta.apex, first_ns, meta.soa_serial),
+          csk,
+          meta,
+          inception,
+          expiration,
+        )
+      use Nil <- result.try(write_signed_batches(
+        conn,
+        "INSERT OR REPLACE INTO presigned_rrsets VALUES ",
+        [soa_signed],
+        expiration,
+        meta.soa_serial,
+        now,
+      ))
+
+      // 6. O(1) check whether any unrelated rows aged into the refresh window;
+      //    only touch them if so (O(d log R)).
+      use refreshed <- result.try(resign_expiring_if_any(
+        conn,
+        csk,
+        meta,
+        inception,
+        expiration,
+        refresh_horizon,
+        now,
+      ))
+      case refreshed {
+        Error(Nil) -> emit_full_after_bump(conn, csk, now, actor)
+        Ok(refreshed_count) -> {
+          let updated =
+            list.length(txt_writes)
+            + list.length(nsec_writes)
+            + 1
+            + refreshed_count
+          use Nil <- result.try(write_audit(
+            conn,
+            now,
+            actor,
+            meta.soa_serial,
+            updated,
+            "incremental",
+          ))
+          Ok(meta.soa_serial)
+        }
+      }
+    }
+  }
+}
+
+/// O(d log R) incremental resign: refreshes only rows inside the refresh
+/// window plus the apex SOA, falling back to a full rebuild if empty, key
+/// mismatched, or clock stepped backwards.
+fn emit_resign_in_tx(
+  conn: Connection,
+  csk: Csk,
+  now: Int,
+  actor: String,
+) -> Result(Int, PublishError) {
+  use _ <- result.try(exec(
+    conn,
+    "UPDATE zone_meta SET soa_serial = soa_serial + 1 WHERE id = 1",
+  ))
+  use meta <- result.try(model.read_meta(conn) |> result.map_error(Model))
+  use Nil <- result.try(check_key_and_gate(conn, csk, meta, False))
+  use can_inc <- result.try(can_update_incrementally(conn, meta, now))
+  case can_inc {
+    False -> emit_full_after_bump(conn, csk, now, actor)
+    True -> {
+      use first_ns <- result.try(
+        model.read_first_ns(conn, meta.apex)
+        |> result.map_error(Model)
+        |> result.try(fn(opt) {
+          case opt {
+            Some(ns) -> Ok(ns)
+            None -> Error(Build(build.NoNameservers))
+          }
+        }),
+      )
+      let inception = now - meta.sig_inception_skew
+      let expiration = now + meta.sig_validity
+      let refresh_horizon = now + meta.sig_refresh_before
+
+      // Update apex SOA first so its sig_expires_at moves past refresh_horizon.
+      let soa_signed =
+        sign_one_rrset(
+          build_soa(meta.apex, first_ns, meta.soa_serial),
+          csk,
+          meta,
+          inception,
+          expiration,
+        )
+      use Nil <- result.try(write_signed_batches(
+        conn,
+        "INSERT OR REPLACE INTO presigned_rrsets VALUES ",
+        [soa_signed],
+        expiration,
+        meta.soa_serial,
+        now,
+      ))
+      use refreshed <- result.try(resign_expiring_if_any(
+        conn,
+        csk,
+        meta,
+        inception,
+        expiration,
+        refresh_horizon,
+        now,
+      ))
+      case refreshed {
+        Error(Nil) -> emit_full_after_bump(conn, csk, now, actor)
+        Ok(refreshed_count) -> {
+          use Nil <- result.try(write_audit(
+            conn,
+            now,
+            actor,
+            meta.soa_serial,
+            refreshed_count + 1,
+            "incremental",
+          ))
+          Ok(meta.soa_serial)
+        }
+      }
+    }
+  }
+}
+
+fn build_soa(apex: Name, first_ns: Name, serial: Int) -> Rrset {
+  build.Rrset(apex, wire.type_soa, build.ttl_data, [
+    rdata.soa(
+      first_ns,
+      ["hostmaster", ..apex],
+      serial,
+      86_400,
+      7200,
+      1_209_600,
+      build.ttl_data,
+    ),
+  ])
+}
+
+fn sign_one_rrset(
+  rrset: Rrset,
+  csk: Csk,
+  meta: model.ZoneMeta,
+  inception: Int,
+  expiration: Int,
+) -> Signed {
+  let sorted = list.sort(rrset.rdatas, bit_array.compare)
+  let rrset_wire =
+    sorted
+    |> list.map(fn(rd) { rdata.rr(rrset.owner, rrset.rtype, rrset.ttl, rd) })
+    |> bit_array.concat
+  let rrsig_wire =
+    sign.sign_rrset(
+      csk,
+      meta.key_tag,
+      meta.apex,
+      rrset.owner,
+      rrset.rtype,
+      rrset.ttl,
+      sorted,
+      inception,
+      expiration,
+    )
+  Signed(rrset.owner, rrset.rtype, rrset.ttl, rrset_wire, rrsig_wire)
+}
+
+fn sign_if_needed(
+  rrset: Rrset,
+  existing: Option(ExistingRrset),
+  csk: Csk,
+  meta: model.ZoneMeta,
+  inception: Int,
+  expiration: Int,
+  refresh_horizon: Int,
+  now: Int,
+) -> Option(Signed) {
+  let sorted = list.sort(rrset.rdatas, bit_array.compare)
+  let rrset_wire =
+    sorted
+    |> list.map(fn(rd) { rdata.rr(rrset.owner, rrset.rtype, rrset.ttl, rd) })
+    |> bit_array.concat
+  let reusable = case existing {
+    Some(prev) ->
+      prev.ttl == rrset.ttl
+      && prev.rrset_wire == rrset_wire
+      && prev.signed_at <= now
+      && prev.sig_expires_at > refresh_horizon
+      && rrsig_key_tag_matches(prev.rrsig_wire, rrset.owner, meta.key_tag)
+    None -> False
+  }
+  case reusable {
+    True -> None
+    False -> {
+      let rrsig_wire =
+        sign.sign_rrset(
+          csk,
+          meta.key_tag,
+          meta.apex,
+          rrset.owner,
+          rrset.rtype,
+          rrset.ttl,
+          sorted,
+          inception,
+          expiration,
+        )
+      Some(Signed(rrset.owner, rrset.rtype, rrset.ttl, rrset_wire, rrsig_wire))
+    }
+  }
+}
+
+fn load_existing_one(
+  conn: Connection,
+  owner_str: String,
+  rtype: Int,
+) -> Result(Option(ExistingRrset), PublishError) {
+  use rows <- result.try(
+    sqlite.query(
+      conn,
+      "SELECT ttl, rrset_wire, rrsig_wire, sig_expires_at, signed_at
+       FROM presigned_rrsets WHERE name = ? AND rtype = ?",
+      [Text(owner_str), VInt(rtype)],
+    )
+    |> result.map_error(Db),
+  )
+  case rows {
+    [] -> Ok(None)
+    [
+      [
+        VInt(ttl),
+        Blob(rrset_wire),
+        Blob(rrsig_wire),
+        VInt(sig_expires_at),
+        VInt(signed_at),
+      ],
+    ] ->
+      Ok(
+        Some(ExistingRrset(
+          ttl,
+          rrset_wire,
+          rrsig_wire,
+          sig_expires_at,
+          signed_at,
+        )),
+      )
+    _ -> Error(Db(sqlite.Protocol))
+  }
+}
+
+fn find_prev_owner(
+  conn: Connection,
+  sort_key: BitArray,
+) -> Result(Option(Name), PublishError) {
+  use rows <- result.try(
+    sqlite.query(
+      conn,
+      "SELECT name FROM presigned_rrsets
+       WHERE sort_key < ? AND rtype != ?
+       ORDER BY sort_key DESC LIMIT 1",
+      [Blob(sort_key), VInt(wire.type_nsec)],
+    )
+    |> result.map_error(Db),
+  )
+  case rows {
+    [[Text(owner_str)]] ->
+      case name.parse(owner_str) {
+        Ok(owner) -> Ok(Some(owner))
+        Error(Nil) -> Error(Model(model.BadStoredName(owner_str)))
+      }
+    [] -> {
+      // Wrap around to the ring tail (should only happen if sort_key <= apex).
+      use tail_rows <- result.try(
+        sqlite.query(
+          conn,
+          "SELECT name FROM presigned_rrsets
+           WHERE rtype != ?
+           ORDER BY sort_key DESC LIMIT 1",
+          [VInt(wire.type_nsec)],
+        )
+        |> result.map_error(Db),
+      )
+      case tail_rows {
+        [[Text(owner_str)]] ->
+          case name.parse(owner_str) {
+            Ok(owner) -> Ok(Some(owner))
+            Error(Nil) -> Error(Model(model.BadStoredName(owner_str)))
+          }
+        [] -> Ok(None)
+        _ -> Error(Db(sqlite.Protocol))
+      }
+    }
+    _ -> Error(Db(sqlite.Protocol))
+  }
+}
+
+fn find_next_owner(
+  conn: Connection,
+  sort_key: BitArray,
+  apex: Name,
+) -> Result(Name, PublishError) {
+  use rows <- result.try(
+    sqlite.query(
+      conn,
+      "SELECT name FROM presigned_rrsets
+       WHERE sort_key > ? AND rtype != ?
+       ORDER BY sort_key ASC LIMIT 1",
+      [Blob(sort_key), VInt(wire.type_nsec)],
+    )
+    |> result.map_error(Db),
+  )
+  case rows {
+    [[Text(owner_str)]] ->
+      case name.parse(owner_str) {
+        Ok(owner) -> Ok(owner)
+        Error(Nil) -> Error(Model(model.BadStoredName(owner_str)))
+      }
+    [] -> Ok(apex)
+    _ -> Error(Db(sqlite.Protocol))
+  }
+}
+
+fn owner_non_nsec_types(
+  conn: Connection,
+  owner_str: String,
+) -> Result(List(Int), PublishError) {
+  use rows <- result.try(
+    sqlite.query(
+      conn,
+      "SELECT rtype FROM presigned_rrsets
+       WHERE name = ? AND rtype != ?
+       ORDER BY rtype ASC",
+      [Text(owner_str), VInt(wire.type_nsec)],
+    )
+    |> result.map_error(Db),
+  )
+  list.try_map(rows, fn(row) {
+    case row {
+      [VInt(rtype)] -> Ok(rtype)
+      _ -> Error(Db(sqlite.Protocol))
+    }
+  })
+}
+
+/// Checks in O(1) via `presigned_by_expiry` whether any row is inside the
+/// refresh window; if so, re-signs expiring rows in bounded 128-row batches
+/// (automatically downshifting to 1-row batches on SQLITE_TOOBIG when multiple
+/// legacy oversized RRsets expire together).
+/// Returns `Ok(Error(Nil))` if a stored wire blob cannot be decoded (caller
+/// falls back to `emit_full_after_bump`).
+fn resign_expiring_if_any(
+  conn: Connection,
+  csk: Csk,
+  meta: model.ZoneMeta,
+  inception: Int,
+  expiration: Int,
+  refresh_horizon: Int,
+  now: Int,
+) -> Result(Result(Int, Nil), PublishError) {
+  use rows <- result.try(
+    sqlite.query(conn, "SELECT min(sig_expires_at) FROM presigned_rrsets", [])
+    |> result.map_error(Db),
+  )
+  case rows {
+    [[VInt(min_exp)]] if min_exp <= refresh_horizon ->
+      resign_expiring_batches(
+        conn,
+        csk,
+        meta,
+        inception,
+        expiration,
+        refresh_horizon,
+        now,
+        existing_page_size,
+        0,
+      )
+    _ -> Ok(Ok(0))
+  }
+}
+
+fn resign_expiring_batches(
+  conn: Connection,
+  csk: Csk,
+  meta: model.ZoneMeta,
+  inception: Int,
+  expiration: Int,
+  refresh_horizon: Int,
+  now: Int,
+  batch_limit: Int,
+  total: Int,
+) -> Result(Result(Int, Nil), PublishError) {
+  let fetched =
+    sqlite.query(
+      conn,
+      "SELECT name, rtype, ttl, rrset_wire
+       FROM presigned_rrsets
+       WHERE sig_expires_at <= ?
+       ORDER BY sig_expires_at ASC
+       LIMIT ?",
+      [VInt(refresh_horizon), VInt(batch_limit)],
+    )
+  case fetched {
+    // Multiple legacy multi-MiB RRsets expiring together can exceed csqlite's
+    // 64 MiB response frame under LIMIT 128; downshift to LIMIT 1 (each row is
+    // bounded by SQLITE_LIMIT_LENGTH = 16 MiB) with zero steady-state overhead.
+    Error(sqlite.Sqlite(code, _)) if batch_limit > 1 && code % 256 == 18 ->
+      resign_expiring_batches(
+        conn,
+        csk,
+        meta,
+        inception,
+        expiration,
+        refresh_horizon,
+        now,
+        1,
+        total,
+      )
+    Error(e) -> Error(Db(e))
+    Ok([]) -> Ok(Ok(total))
+    Ok(rows) -> {
+      let parsed =
+        list.try_map(rows, fn(row) {
+          case row {
+            [Text(owner_str), VInt(rtype), VInt(ttl), Blob(rrset_wire)] -> {
+              use owner <- result.try(name.parse(owner_str))
+              use rdatas <- result.try(wire.extract_rdatas(rrset_wire))
+              let rrsig_wire =
+                sign.sign_rrset(
+                  csk,
+                  meta.key_tag,
+                  meta.apex,
+                  owner,
+                  rtype,
+                  ttl,
+                  rdatas,
+                  inception,
+                  expiration,
+                )
+              Ok(Signed(owner, rtype, ttl, rrset_wire, rrsig_wire))
+            }
+            _ -> Error(Nil)
+          }
+        })
+      case parsed {
+        Error(Nil) -> Ok(Error(Nil))
+        Ok(signed) -> {
+          use Nil <- result.try(write_signed_batches(
+            conn,
+            "INSERT OR REPLACE INTO presigned_rrsets VALUES ",
+            signed,
+            expiration,
+            meta.soa_serial,
+            now,
+          ))
+          resign_expiring_batches(
+            conn,
+            csk,
+            meta,
+            inception,
+            expiration,
+            refresh_horizon,
+            now,
+            batch_limit,
+            total + list.length(signed),
+          )
+        }
+      }
+    }
+  }
+}
+
+fn write_audit(
+  conn: Connection,
+  now: Int,
+  actor: String,
+  soa_serial: Int,
+  rrset_count: Int,
+  mode: String,
+) -> Result(Nil, PublishError) {
+  sqlite.exec(
+    conn,
+    "INSERT INTO audit_log (at, actor, org_id, action, detail)
+     VALUES (?, ?, NULL, 'zone.publish', ?)",
+    [
+      VInt(now),
+      Text(actor),
+      Text(
+        "{\"serial\":"
+        <> int.to_string(soa_serial)
+        <> ",\"rrsets\":"
+        <> int.to_string(rrset_count)
+        <> ",\"mode\":\""
+        <> mode
+        <> "\"}",
+      ),
+    ],
+  )
+  |> result.map_error(Db)
+  |> result.replace(Nil)
 }
 
 const existing_page_size = 128
@@ -376,15 +1262,10 @@ fn load_existing_after(
           "SELECT name, rtype, ttl, rrset_wire, rrsig_wire, sig_expires_at,
                   signed_at
            FROM presigned_rrsets
-           WHERE (name > ?) OR (name = ? AND rtype > ?)
+           WHERE (name, rtype) > (?, ?)
            ORDER BY name ASC, rtype ASC
            LIMIT ?",
-          [
-            Text(last_name),
-            Text(last_name),
-            VInt(last_rtype),
-            VInt(existing_page_size),
-          ],
+          [Text(last_name), VInt(last_rtype), VInt(existing_page_size)],
         )
     }
     |> result.map_error(Db),
@@ -737,7 +1618,7 @@ pub fn adopt_serve(
     )
     // As at boot, signing existing membership allows DNSKEY/DS bootstrap.
     // Normal API writes retain their transparency gate.
-    emit(conn, csk, now, "system:dns-mode:adopt-serve", False, False)
+    emit(conn, csk, now, "system:dns-mode:adopt-serve", False, False, False)
     |> result.map_error(fn(e) { string.inspect(e) })
   })
 }
@@ -797,7 +1678,7 @@ fn stage_incoming_in_tx(
       [Blob(incoming_public), VInt(tag)],
     ),
   )
-  emit(conn, csk, now, actor, False, False)
+  emit(conn, csk, now, actor, False, False, False)
 }
 
 /// Promotes the staged key: it becomes the signer, and the outgoing key
@@ -844,5 +1725,5 @@ fn promote_incoming_in_tx(
       [Blob(csk.public), VInt(tag), Blob(<<>>)],
     ),
   )
-  emit(conn, csk, now, actor, True, False)
+  emit(conn, csk, now, actor, True, False, False)
 }

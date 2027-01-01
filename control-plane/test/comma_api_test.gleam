@@ -39,13 +39,17 @@ type Env {
 }
 
 fn setup() -> Env {
-  setup_full([comma_cfg()], fn(_conn) { Nil }, fn(_conn, _now, _actor, _change) {
-    Ok(1)
-  })
+  setup_full(
+    [comma_cfg()],
+    fn(_conn) { Nil },
+    fn(_conn, _now, _actor, _change, _scope) { Ok(1) },
+  )
 }
 
 fn setup_seeded(seed: fn(sqlite.Connection) -> Nil) -> Env {
-  setup_full([comma_cfg()], seed, fn(_conn, _now, _actor, _change) { Ok(1) })
+  setup_full([comma_cfg()], seed, fn(_conn, _now, _actor, _change, _scope) {
+    Ok(1)
+  })
 }
 
 /// A migrated database carrying the shared hub org + its OIDC provider (every
@@ -54,8 +58,13 @@ fn setup_seeded(seed: fn(sqlite.Connection) -> Nil) -> Env {
 fn setup_full(
   comma: List(config.CommaProvisioning),
   seed: fn(sqlite.Connection) -> Nil,
-  publish_in_tx: fn(sqlite.Connection, Int, String, publish.Change) ->
-    Result(Int, publish.PublishError),
+  publish_in_tx: fn(
+    sqlite.Connection,
+    Int,
+    String,
+    publish.Change,
+    publish.Scope,
+  ) -> Result(Int, publish.PublishError),
 ) -> Env {
   let db_path = tmp_db()
   let assert Ok(conn) = db.open_primary(db_path)
@@ -232,6 +241,7 @@ INSERT INTO cue_workspace_orgs
   SELECT comma_workspace_id, org_id, network_id, created_at
   FROM comma_workspace_orgs;
 DROP TABLE comma_workspace_orgs;
+DROP INDEX presigned_by_expiry;
 PRAGMA user_version = 15;
 "
 
@@ -248,7 +258,8 @@ pub fn workspace_provisioned_before_rename_keeps_its_org_test() {
   // Put the mapping back into its V15 shape, then migrate forward.
   let assert Ok(conn) = db.open_primary(env.db_path)
   let assert Ok(_) = sqlite.script(conn, v15_workspace_map)
-  let assert Ok(17) = migrate.migrate(conn)
+  let assert Ok(v) = migrate.migrate(conn)
+  assert v == migrate.build_version()
   sqlite.close(conn)
 
   let again =
@@ -293,7 +304,7 @@ fn setup_two_environments() -> Env {
         )
       Nil
     },
-    fn(_conn, _now, _actor, _change) { Ok(1) },
+    fn(_conn, _now, _actor, _change, _scope) { Ok(1) },
   )
 }
 
@@ -476,7 +487,9 @@ pub fn absent_secret_is_unauthenticated_test() {
 
 pub fn disabled_provisioning_is_unavailable_test() {
   let env =
-    setup_full([], fn(_conn) { Nil }, fn(_conn, _now, _actor, _change) { Ok(1) })
+    setup_full([], fn(_conn) { Nil }, fn(_conn, _now, _actor, _change, _scope) {
+      Ok(1)
+    })
   let resp =
     put(env, "wsp_g", Some(secret), body("G", "usr_grace", "g@comma.test"))
   assert resp.status == 503
@@ -491,7 +504,7 @@ pub fn unknown_hub_provider_is_unavailable_test() {
     setup_full(
       [config.CommaProvisioning("", secret, "no-such-provider")],
       fn(_conn) { Nil },
-      fn(_conn, _now, _actor, _change) { Ok(1) },
+      fn(_conn, _now, _actor, _change, _scope) { Ok(1) },
     )
   let resp =
     put(env, "wsp_h", Some(secret), body("H", "usr_ivan", "i@comma.test"))
@@ -639,7 +652,7 @@ pub fn concurrent_provisioning_reuses_the_winning_mapping_test() {
     setup_full(
       [comma_cfg()],
       fn(_conn) { Nil },
-      fn(_conn, _now, _actor, _change) {
+      fn(_conn, _now, _actor, _change, _scope) {
         // A subject can only be received by the process that created it. Each
         // publisher therefore makes its own gate and hands the sending half to
         // the test process.
@@ -687,6 +700,96 @@ pub fn concurrent_provisioning_reuses_the_winning_mapping_test() {
   assert string.contains(second_body, "\"network_id\":\"" <> network_id <> "\"")
   assert count(env, "SELECT count(*) FROM comma_workspace_orgs", []) == 1
   assert count(env, "SELECT count(*) FROM networks", []) == 1
+}
+
+pub fn concurrent_first_enrollment_converges_without_false_409_test() {
+  let publish_entered = process.new_subject()
+  let responses = process.new_subject()
+  let env =
+    setup_full(
+      [comma_cfg()],
+      fn(_conn) { Nil },
+      fn(_conn, _now, _actor, _change, scope) {
+        // Gate only the device-enrollment publish (Networks non-empty), not
+        // the initial workspace provisioning.
+        case scope {
+          publish.Networks([_, ..]) -> {
+            let release = process.new_subject()
+            process.send(publish_entered, release)
+            let assert Ok(Nil) = process.receive(release, 5000)
+            Ok(2)
+          }
+          _ -> Ok(1)
+        }
+      },
+    )
+  let subject = "usr_enroll_race"
+  let email = "enroll-race@comma.test"
+  assert put(env, "wsp_enroll_race", Some(secret), body("R", subject, email)).status
+    == 200
+  let nk = fixtures.nk()
+  let payload = device_body(nk, "laptop", subject, email)
+
+  process.spawn_unlinked(fn() {
+    process.send(
+      responses,
+      post_device(env, "wsp_enroll_race", Some(secret), payload),
+    )
+  })
+  let assert Ok(first_release) = process.receive(publish_entered, 2000)
+
+  // Second request races for the exact same (workspace, nk) while the first
+  // holds BEGIN IMMEDIATE inside publish_in_tx.
+  process.spawn_unlinked(fn() {
+    process.send(
+      responses,
+      post_device(env, "wsp_enroll_race", Some(secret), payload),
+    )
+  })
+  process.sleep(100)
+  process.send(first_release, Nil)
+
+  let assert Ok(r1) = process.receive(responses, 5000)
+  let assert Ok(r2) = process.receive(responses, 5000)
+  assert r1.status == 200
+  assert r2.status == 200
+  let b1 = simulate.read_body(r1)
+  let b2 = simulate.read_body(r2)
+  // Exactly one created and one idempotent replay; no second zone publish.
+  assert {
+      string.contains(b1, "\"created\":true")
+      && string.contains(b2, "\"created\":false")
+    }
+    || {
+      string.contains(b1, "\"created\":false")
+      && string.contains(b2, "\"created\":true")
+    }
+  assert process.receive(publish_entered, 100) == Error(Nil)
+  assert count(env, "SELECT count(*) FROM devices", []) == 1
+  assert count(env, "SELECT count(*) FROM network_devices", []) == 1
+}
+
+pub fn repeat_provisioning_when_converged_skips_zone_publish_test() {
+  let publishes = process.new_subject()
+  let env =
+    setup_full(
+      [comma_cfg()],
+      fn(_conn) { Nil },
+      fn(_conn, _now, _actor, _change, _scope) {
+        process.send(publishes, Nil)
+        Ok(1)
+      },
+    )
+  let payload = body("Steady", "usr_steady", "steady@comma.test")
+  assert put(env, "wsp_steady", Some(secret), payload).status == 200
+  assert process.receive(publishes, 500) == Ok(Nil)
+
+  // Already mapped, owner present, browse & cloud_hosted enabled, no collect
+  // queue entry -> repeat call returns 200 without re-publishing the zone.
+  let second = put(env, "wsp_steady", Some(secret), payload)
+  assert second.status == 200
+  assert string.contains(simulate.read_body(second), "\"created\":false")
+  assert process.receive(publishes, 100) == Error(Nil)
 }
 
 pub fn existing_device_key_cannot_cross_workspace_orgs_test() {
@@ -919,7 +1022,7 @@ pub fn rejected_backfill_rolls_back_flags_placement_and_collection_test() {
   sqlite.close(conn)
   let assert router.Writable(auth) = env.ctx.api
   let blocked_auth =
-    auth_api.AuthContext(..auth, publish_in_tx: fn(_, _, _, _) {
+    auth_api.AuthContext(..auth, publish_in_tx: fn(_, _, _, _, _) {
       Error(publish.NoRekorRecord(1))
     })
   let blocked =

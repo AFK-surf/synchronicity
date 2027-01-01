@@ -25,8 +25,8 @@
 import api/auth_api.{type AuthContext, with_db}
 import api/comma_api
 import api/common.{
-  audit, body_decoder, constraint_response, db_error, ok_json, text_at,
-  transaction, zone_mutation,
+  audit, body_decoder, constraint_response, db_error, device_networks, ok_json,
+  text_at, transaction, zone_mutation, zone_mutation_scoped,
 }
 import api/middleware.{error_json, now_unix}
 import api/reads.{type Reads}
@@ -440,6 +440,7 @@ pub fn register_device(
                   ctx,
                   who,
                   org_id,
+                  slug,
                   network_id,
                   network,
                   label,
@@ -452,6 +453,7 @@ pub fn register_device(
                   ctx,
                   who,
                   org_id,
+                  slug,
                   device_id,
                   network,
                   label,
@@ -518,61 +520,69 @@ fn create_slot(
   ctx: AuthContext,
   who: Principal,
   org_id: String,
+  slug: String,
   network_id: String,
   network: String,
   label: String,
   nk: String,
   nk_bytes: BitArray,
 ) -> Response {
-  zone_mutation(conn, ctx, who, publish.Widening, fn() {
-    let device_id = id.new()
-    let work = {
-      use _ <- result.try(
-        sqlite.exec(conn, "INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?)", [
-          Text(device_id),
-          Text(org_id),
-          Text(label),
-          // No relay, no addr: see `register_device`.
-          Null,
-          Null,
-          // `who.user_id` is the `system-dataplane` row migration v12 seeds —
-          // `devices.created_by` references `users`, and a hosted device
-          // should name the service rather than borrow some operator's id.
-          Text(who.user_id),
-          VInt(now_unix()),
-        ]),
-      )
-      use _ <- result.try(
-        sqlite.exec(
-          conn,
-          "INSERT INTO device_keys VALUES (?, ?, ?, ?, 'active', ?, NULL)",
-          [
-            Text(id.new()),
+  zone_mutation(
+    conn,
+    ctx,
+    who,
+    publish.Widening,
+    publish.Networks([#(slug, network)]),
+    fn() {
+      let device_id = id.new()
+      let work = {
+        use _ <- result.try(
+          sqlite.exec(conn, "INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?)", [
             Text(device_id),
-            Text(nk),
-            Blob(nk_bytes),
+            Text(org_id),
+            Text(label),
+            // No relay, no addr: see `register_device`.
+            Null,
+            Null,
+            // `who.user_id` is the `system-dataplane` row migration v12 seeds —
+            // `devices.created_by` references `users`, and a hosted device
+            // should name the service rather than borrow some operator's id.
+            Text(who.user_id),
             VInt(now_unix()),
-          ],
-        ),
-      )
-      use _ <- result.try(
-        sqlite.exec(conn, "INSERT INTO network_devices VALUES (?, ?, ?)", [
-          Text(network_id),
-          Text(device_id),
-          VInt(now_unix()),
-        ]),
-      )
-      audit(conn, who, org_id, "cloud-hosting.device.register", [
-        #("network", json.string(network)),
-        #("label", json.string(label)),
-        #("nk", json.string(nk)),
-      ])
-    }
-    case work {
-      Ok(Nil) -> Ok(registered(device_id, label, nk, "active", True))
-      Error(e) -> Error(constraint_response(e))
-    }
-  })
+          ]),
+        )
+        use _ <- result.try(
+          sqlite.exec(
+            conn,
+            "INSERT INTO device_keys VALUES (?, ?, ?, ?, 'active', ?, NULL)",
+            [
+              Text(id.new()),
+              Text(device_id),
+              Text(nk),
+              Blob(nk_bytes),
+              VInt(now_unix()),
+            ],
+          ),
+        )
+        use _ <- result.try(
+          sqlite.exec(conn, "INSERT INTO network_devices VALUES (?, ?, ?)", [
+            Text(network_id),
+            Text(device_id),
+            VInt(now_unix()),
+          ]),
+        )
+        audit(conn, who, org_id, "cloud-hosting.device.register", [
+          #("network", json.string(network)),
+          #("label", json.string(label)),
+          #("nk", json.string(nk)),
+        ])
+      }
+      case work {
+        Ok(Nil) -> Ok(registered(device_id, label, nk, "active", True))
+        Error(e) -> Error(constraint_response(e))
+      }
+    },
+  )
 }
 
 /// The new key becomes active and any live key under this label moves to
@@ -588,14 +598,16 @@ fn rotate_slot(
   ctx: AuthContext,
   who: Principal,
   org_id: String,
+  slug: String,
   device_id: String,
   network: String,
   label: String,
   nk: String,
   nk_bytes: BitArray,
 ) -> Response {
-  zone_mutation(conn, ctx, who, publish.Widening, fn() {
+  zone_mutation_scoped(conn, ctx, who, publish.Widening, fn() {
     let work = {
+      use affected <- result.try(device_networks(conn, device_id))
       use _ <- result.try(
         sqlite.exec(
           conn,
@@ -617,14 +629,21 @@ fn rotate_slot(
           ],
         ),
       )
-      audit(conn, who, org_id, "cloud-hosting.device.rotate", [
-        #("network", json.string(network)),
-        #("label", json.string(label)),
-        #("nk", json.string(nk)),
-      ])
+      use _ <- result.try(
+        audit(conn, who, org_id, "cloud-hosting.device.rotate", [
+          #("network", json.string(network)),
+          #("label", json.string(label)),
+          #("nk", json.string(nk)),
+        ]),
+      )
+      Ok([#(slug, network), ..affected] |> list.unique)
     }
     case work {
-      Ok(Nil) -> Ok(registered(device_id, label, nk, "active", True))
+      Ok(targets) ->
+        Ok(#(
+          registered(device_id, label, nk, "active", True),
+          publish.Networks(targets),
+        ))
       Error(e) -> Error(constraint_response(e))
     }
   })
@@ -763,7 +782,7 @@ pub fn retire_key(
                 // ever a claim the transparency gate should be able to hold
                 // back — a key this service has decided to withdraw must reach
                 // the wire whatever the gate is doing.
-                zone_mutation(conn, ctx, who, publish.Narrowing, fn() {
+                zone_mutation_scoped(conn, ctx, who, publish.Narrowing, fn() {
                   // Only a revocation is a retirement time; a `retiring` key
                   // has not left yet, and `devices_api` stamps the column at
                   // the same moment for the same reason.
@@ -775,27 +794,32 @@ pub fn retire_key(
                     )
                     False -> #("retiring", Null, "cloud-hosting.key.retire")
                   }
-                  let update =
-                    sqlite.exec(
-                      conn,
-                      "UPDATE device_keys SET state = ?, retired_at = ?
+                  let work = {
+                    use affected <- result.try(device_networks(conn, device_id))
+                    use _ <- result.try(
+                      sqlite.exec(
+                        conn,
+                        "UPDATE device_keys SET state = ?, retired_at = ?
                        WHERE id = ?",
-                      [Text(next), retired_at, Text(key_id)],
+                        [Text(next), retired_at, Text(key_id)],
+                      ),
                     )
-                  case update {
-                    Ok(_) -> {
-                      let _ =
-                        audit(conn, who, org_id, action, [
-                          #("network", json.string(network)),
-                          #("nk", json.string(nk)),
-                        ])
-                      Ok(
+                    let _ =
+                      audit(conn, who, org_id, action, [
+                        #("network", json.string(network)),
+                        #("nk", json.string(nk)),
+                      ])
+                    Ok([#(slug, network), ..affected] |> list.unique)
+                  }
+                  case work {
+                    Ok(targets) ->
+                      Ok(#(
                         json.object([
                           #("nk", json.string(nk)),
                           #("state", json.string(next)),
                         ]),
-                      )
-                    }
+                        publish.Networks(targets),
+                      ))
                     Error(e) -> Error(constraint_response(e))
                   }
                 })

@@ -402,3 +402,29 @@ fn count_rrs_from(blob: BitArray, offset: Int, acc: Int) -> Result(Int, Nil) {
     }
   }
 }
+
+/// Extracts the raw RDATA list from an uncompressed RRset wire blob (as
+/// stored in `presigned_rrsets.rrset_wire`), preserving wire order.
+pub fn extract_rdatas(blob: BitArray) -> Result(List(BitArray), Nil) {
+  extract_rdatas_from(blob, 0, [])
+}
+
+fn extract_rdatas_from(
+  blob: BitArray,
+  offset: Int,
+  acc: List(BitArray),
+) -> Result(List(BitArray), Nil) {
+  case offset == bit_array.byte_size(blob) {
+    True -> Ok(list.reverse(acc))
+    False -> {
+      use #(_, offset) <- result.try(decode_name(blob, offset, 0))
+      case bit_array.slice(blob, offset, 10) {
+        Ok(<<_:int-size(64), rdlen:int-size(16)>>) -> {
+          use rd <- result.try(bit_array.slice(blob, offset + 10, rdlen))
+          extract_rdatas_from(blob, offset + 10 + rdlen, [rd, ..acc])
+        }
+        _ -> Error(Nil)
+      }
+    }
+  }
+}

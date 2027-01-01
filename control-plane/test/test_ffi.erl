@@ -4,7 +4,78 @@
 -module(test_ffi).
 -export([tmp_db/0, kill9/1, rename/2, udp_roundtrip/2, http_get/2]).
 -export([smtp_listen/0, smtp_transcript/0]).
--export([abandon_pool_checkout/2, suspend_proc/1, resume_proc/1]).
+-export([abandon_pool_checkout/2, suspend_proc/1, resume_proc/1, port_has_os_pid/1,
+         run_isolated_tests/0]).
+
+%% Runs every discovered `*_test/0` (and `*_test_/0` generator) sequentially
+%% in its own spawned EUnit process while keeping `gleeunit_progress` output.
+%% Per-test process exit triggers `pool.start`'s owner monitor and
+%% `cp_port_ffi`'s creator monitor immediately after each test instead of
+%% accumulating hundreds of csqlite processes and pipe fds across the suite
+%% (which otherwise hits OpenBSD's `ulimit -n 1024` / `ulimit -p 512`).
+run_isolated_tests() ->
+    Files = filelib:wildcard("**/*.{erl,gleam}", "test"),
+    Mods = lists:usort([
+        begin
+            S = case lists:suffix(".gleam", F) of
+                true ->
+                    Base = lists:sublist(F, length(F) - 6),
+                    lists:flatten(string:replace(Base, "/", "@", all));
+                false ->
+                    filename:basename(F, ".erl")
+            end,
+            list_to_atom(S)
+        end || F <- Files
+    ]),
+    Tests = lists:append([
+        case code:ensure_loaded(Mod) of
+            {module, Mod} ->
+                lists:filtermap(fun
+                    ({Fun, 0}) ->
+                        Name = atom_to_list(Fun),
+                        case {lists:suffix("_test", Name), lists:suffix("_test_", Name)} of
+                            {true, _} -> {true, {spawn, {Mod, Fun}}};
+                            {_, true} -> {true, {spawn, {generator, Mod, Fun}}};
+                            _ -> false
+                        end;
+                    (_) ->
+                        false
+                end, Mod:module_info(exports));
+            {error, Reason} ->
+                io:format(standard_error,
+                          "failed to load test module ~p: ~p~n",
+                          [Mod, Reason]),
+                erlang:halt(1)
+        end || Mod <- Mods
+    ]),
+    case Tests of
+        [] ->
+            io:format(standard_error, "no test functions discovered under test/~n", []),
+            erlang:halt(1);
+        _ ->
+            ok
+    end,
+    Options = [
+        verbose,
+        no_tty,
+        {report, {gleeunit_progress, [{colored, true}]}},
+        {scale_timeouts, 10}
+    ],
+    Code = case eunit:test(Tests, Options) of
+        ok -> 0;
+        _ -> 1
+    end,
+    erlang:halt(Code).
+
+port_has_os_pid(OsPid) when is_integer(OsPid), OsPid > 0 ->
+    lists:any(fun(P) ->
+        case erlang:port_info(P, os_pid) of
+            {os_pid, OsPid} -> true;
+            _ -> false
+        end
+    end, erlang:ports());
+port_has_os_pid(_) ->
+    false.
 
 suspend_proc(Pid) ->
     true = erlang:suspend_process(Pid),
@@ -37,7 +108,7 @@ await_pool_checkout(_Dispatcher, _Borrower, 0) ->
 await_pool_checkout(Dispatcher, Borrower, Attempts) ->
     {messages, Messages} = process_info(Dispatcher, messages),
     case lists:any(fun
-        ({_, {checkout, Caller, _, _, _}}) when Caller == Borrower -> true;
+        ({_, {checkout, Caller, _, _}}) when Caller == Borrower -> true;
         (_) -> false
     end, Messages) of
         true -> ok;

@@ -34,8 +34,8 @@
 import api/api_keys_api
 import api/auth_api.{type AuthContext, with_db}
 import api/common.{
-  audit, body_decoder, constraint_response, db_error, ok_json, transaction,
-  zone_mutation,
+  audit, body_decoder, constraint_response, db_error, ok_json, publish_error,
+  transaction,
 }
 import api/middleware.{Bearer, error_json, now_unix, presented}
 import auth/api_key
@@ -111,7 +111,8 @@ pub fn provision_workspace(
 }
 
 /// Create or refresh a Comma-managed network under the same writer lock and
-/// transparency gate. The caller reads the nested result in either case.
+/// transparency gate. When the mapping, owner membership, flags, collection
+/// queue, and placement are already converged, return 200 without re-publishing.
 fn converge(
   conn: Connection,
   ctx: AuthContext,
@@ -120,40 +121,170 @@ fn converge(
   ws_name: String,
   owner: Owner,
 ) -> Response {
-  // A synthetic principal: the provisioning secret has already authenticated
-  // the caller, so `who` is only the audit/zone actor here.
   let who = provisioning_principal()
+  let outcome =
+    transaction(conn, fn() {
+      case find_workspace_org(conn, cfg, comma_workspace_id) {
+        Error(response) -> Error(response)
+        Ok(Some(#(org_id, network_id))) -> {
+          use already_ready <- result.try(workspace_already_converged(
+            conn,
+            cfg,
+            org_id,
+            network_id,
+            owner,
+          ))
+          case already_ready {
+            Some(#(slug, sync_user_id)) ->
+              case model.read_meta(conn) {
+                Ok(meta) ->
+                  Ok(#(
+                    provisioned(org_id, slug, network_id, sync_user_id, False),
+                    meta.soa_serial,
+                    False,
+                  ))
+                Error(_) -> Error(db_error())
+              }
+            None -> {
+              use sync_user_id <- result.try(ensure_owner(
+                conn,
+                cfg,
+                org_id,
+                owner,
+              ))
+              use _ <- result.try(enable_cloud_features(conn, network_id))
+              use slug <- result.try(org_slug(conn, org_id))
+              use serial <- result.try(
+                ctx.publish_in_tx(
+                  conn,
+                  now_unix(),
+                  principal.actor(who),
+                  publish.Widening,
+                  publish.Networks([]),
+                )
+                |> result.map_error(publish_error),
+              )
+              Ok(#(
+                provisioned(org_id, slug, network_id, sync_user_id, False),
+                serial,
+                True,
+              ))
+            }
+          }
+        }
+        Ok(None) -> {
+          let org_id = id.new()
+          let network_id = id.new()
 
-  zone_mutation(conn, ctx, who, publish.Widening, fn() {
-    // Resolve the mapping under the writer lock, including concurrent creates.
-    case find_workspace_org(conn, cfg, comma_workspace_id) {
-      Error(response) -> Error(response)
-      Ok(Some(#(org_id, network_id))) -> {
-        use sync_user_id <- result.try(ensure_owner(conn, cfg, org_id, owner))
-        use _ <- result.try(enable_cloud_features(conn, network_id))
-        use slug <- result.try(org_slug(conn, org_id))
-        Ok(provisioned(org_id, slug, network_id, sync_user_id, False))
+          use slug <- result.try(insert_org(conn, org_id, ws_name))
+          use _ <- result.try(insert_network(conn, network_id, org_id))
+          use sync_user_id <- result.try(ensure_owner(conn, cfg, org_id, owner))
+          use _ <- result.try(insert_mapping(
+            conn,
+            cfg,
+            comma_workspace_id,
+            org_id,
+            network_id,
+          ))
+          use _ <- result.try(enable_cloud_features(conn, network_id))
+          use serial <- result.try(
+            ctx.publish_in_tx(
+              conn,
+              now_unix(),
+              principal.actor(who),
+              publish.Widening,
+              publish.Networks([]),
+            )
+            |> result.map_error(publish_error),
+          )
+          Ok(#(
+            provisioned(org_id, slug, network_id, sync_user_id, True),
+            serial,
+            True,
+          ))
+        }
       }
-      Ok(None) -> {
-        let org_id = id.new()
-        let network_id = id.new()
+    })
+  case outcome {
+    Ok(#(payload, serial, did_publish)) -> {
+      case did_publish {
+        True -> ctx.published()
+        False -> Nil
+      }
+      json.object([
+        #("ok", json.bool(True)),
+        #("soa_serial", json.int(serial)),
+        #("result", payload),
+      ])
+      |> json.to_string
+      |> wisp.json_response(200)
+    }
+    Error(response) -> response
+  }
+}
 
-        use slug <- result.try(insert_org(conn, org_id, ws_name))
-        use _ <- result.try(insert_network(conn, network_id, org_id))
-        use sync_user_id <- result.try(ensure_owner(conn, cfg, org_id, owner))
-        use _ <- result.try(insert_mapping(
+fn workspace_already_converged(
+  conn: Connection,
+  cfg: CommaProvisioning,
+  org_id: String,
+  network_id: String,
+  owner: Owner,
+) -> Result(Option(#(String, String)), Response) {
+  use maybe_uid <- result.try(find_identity(conn, cfg, owner.subject))
+  case maybe_uid {
+    None -> Ok(None)
+    Some(sync_user_id) -> {
+      let membership =
+        sqlite.query(
           conn,
-          cfg,
-          comma_workspace_id,
-          org_id,
-          network_id,
-        ))
-
-        use _ <- result.try(enable_cloud_features(conn, network_id))
-        Ok(provisioned(org_id, slug, network_id, sync_user_id, True))
+          "SELECT 1 FROM org_members WHERE org_id = ? AND user_id = ?",
+          [Text(org_id), Text(sync_user_id)],
+        )
+      case membership {
+        Error(_) -> Error(db_error())
+        Ok([]) -> Ok(None)
+        Ok([_, ..]) -> {
+          let state =
+            sqlite.query(
+              conn,
+              "SELECT o.slug, n.browse_enabled, n.cloud_hosted,
+                      n.cloud_dp_id IS NOT NULL,
+                      EXISTS(
+                        SELECT 1 FROM cloud_collect_queue q
+                        WHERE q.org_slug = o.slug AND q.network_name = n.name
+                      ),
+                      EXISTS(SELECT 1 FROM data_planes)
+               FROM networks n JOIN orgs o ON o.id = n.org_id
+               WHERE n.id = ?",
+              [Text(network_id)],
+            )
+          case state {
+            Ok([
+              [
+                Text(slug),
+                VInt(browse),
+                VInt(hosted),
+                VInt(has_dp),
+                VInt(in_queue),
+                VInt(any_dp),
+              ],
+            ]) ->
+              case
+                browse == 1
+                && hosted == 1
+                && in_queue == 0
+                && { has_dp == 1 || any_dp == 0 }
+              {
+                True -> Ok(Some(#(slug, sync_user_id)))
+                False -> Ok(None)
+              }
+            Ok(_) -> Ok(None)
+            Error(_) -> Error(db_error())
+          }
+        }
       }
     }
-  })
+  }
 }
 
 /// Match cloud-hosting enable semantics: cancel collection before placement,
@@ -588,22 +719,16 @@ pub fn enroll_device(
                 case hub_provider_exists(conn, cfg) {
                   Error(response) -> response
                   Ok(Nil) ->
-                    case find_workspace_org(conn, cfg, comma_workspace_id) {
-                      Error(response) -> response
-                      Ok(None) -> not_provisioned()
-                      Ok(Some(#(org_id, network_id))) ->
-                        enroll(
-                          conn,
-                          ctx,
-                          cfg,
-                          org_id,
-                          network_id,
-                          owner,
-                          label,
-                          nk,
-                          nk_bytes,
-                        )
-                    }
+                    enroll(
+                      conn,
+                      ctx,
+                      cfg,
+                      comma_workspace_id,
+                      owner,
+                      label,
+                      nk,
+                      nk_bytes,
+                    )
                 }
               })
           }
@@ -612,103 +737,154 @@ pub fn enroll_device(
   }
 }
 
+type EnrollOutcome {
+  AlreadyMember(payload: Json)
+  EnrolledPublished(payload: Json, serial: Int)
+}
+
+/// Resolves workspace mapping, existing device/key ownership, and membership
+/// inside one `BEGIN IMMEDIATE` transaction so concurrent first enrollments
+/// for the same `(workspace, nk)` converge idempotently with 200 instead of
+/// tripping the unique key index with a false 409.
 fn enroll(
   conn: Connection,
   ctx: AuthContext,
   cfg: CommaProvisioning,
-  org_id: String,
-  network_id: String,
-  owner: Owner,
-  label: String,
-  nk: String,
-  nk_bytes: BitArray,
-) -> Response {
-  case existing_device_for_nk(conn, nk_bytes) {
-    Error(response) -> response
-    Ok(Some(#(device_id, device_org_id))) ->
-      case device_org_id == org_id {
-        True -> ensure_member(conn, ctx, org_id, network_id, device_id)
-        False ->
-          error_json(
-            409,
-            "device_org_conflict",
-            "this node key belongs to a device in another org",
-          )
-      }
-    Ok(None) ->
-      create_device(
-        conn,
-        ctx,
-        cfg,
-        org_id,
-        network_id,
-        owner,
-        label,
-        nk,
-        nk_bytes,
-      )
-  }
-}
-
-/// The device already exists (its `nk` is live). Guarantee it is a member of
-/// this network and return it. `enroll` has already verified that the device
-/// and network share an org. An existing membership is a pure repeat and never
-/// touches the zone; a new membership adds zone content and republishes.
-fn ensure_member(
-  conn: Connection,
-  ctx: AuthContext,
-  org_id: String,
-  network_id: String,
-  device_id: String,
-) -> Response {
-  case is_member(conn, network_id, device_id) {
-    Error(response) -> response
-    Ok(True) ->
-      case build_domain(conn, org_id, network_id) {
-        Error(response) -> response
-        Ok(domain) ->
-          ok_json(
-            json.object([
-              #("result", enrolled(device_id, network_id, domain, False)),
-            ]),
-          )
-      }
-    Ok(False) -> {
-      let who = provisioning_principal()
-      zone_mutation(conn, ctx, who, publish.Widening, fn() {
-        use _ <- result.try(insert_network_device(conn, network_id, device_id))
-        use domain <- result.try(build_domain(conn, org_id, network_id))
-        Ok(enrolled(device_id, network_id, domain, False))
-      })
-    }
-  }
-}
-
-/// A new device key: mint the device + key + network membership and publish the
-/// zone. `created_by` must be a real user, so the owner's identity is ensured
-/// first (it exists from provisioning; a miss creates it, or 409s on an email
-/// already owned by a different, unlinked user).
-fn create_device(
-  conn: Connection,
-  ctx: AuthContext,
-  cfg: CommaProvisioning,
-  org_id: String,
-  network_id: String,
+  comma_workspace_id: String,
   owner: Owner,
   label: String,
   nk: String,
   nk_bytes: BitArray,
 ) -> Response {
   let who = provisioning_principal()
-  zone_mutation(conn, ctx, who, publish.Widening, fn() {
-    use user_id <- result.try(ensure_identity(conn, cfg, owner))
-    let device_id = id.new()
-    use _ <- result.try(insert_device(conn, device_id, org_id, label, user_id))
-    use _ <- result.try(insert_device_key(conn, device_id, nk, nk_bytes))
-    use _ <- result.try(insert_network_device(conn, network_id, device_id))
-    use domain <- result.try(build_domain(conn, org_id, network_id))
-    Ok(enrolled(device_id, network_id, domain, True))
-  })
+  let outcome =
+    transaction(conn, fn() {
+      use mapping <- result.try(find_workspace_org(
+        conn,
+        cfg,
+        comma_workspace_id,
+      ))
+      case mapping {
+        None -> Error(not_provisioned())
+        Some(#(org_id, network_id)) -> {
+          use existing <- result.try(existing_device_for_nk(conn, nk_bytes))
+          case existing {
+            Some(#(device_id, device_org_id)) ->
+              case device_org_id == org_id {
+                False ->
+                  Error(error_json(
+                    409,
+                    "device_org_conflict",
+                    "this node key belongs to a device in another org",
+                  ))
+                True -> {
+                  use member <- result.try(is_member(
+                    conn,
+                    network_id,
+                    device_id,
+                  ))
+                  case member {
+                    True -> {
+                      use #(domain, _, _) <- result.try(build_domain_parts(
+                        conn,
+                        org_id,
+                        network_id,
+                      ))
+                      Ok(
+                        AlreadyMember(enrolled(
+                          device_id,
+                          network_id,
+                          domain,
+                          False,
+                        )),
+                      )
+                    }
+                    False -> {
+                      use _ <- result.try(insert_network_device(
+                        conn,
+                        network_id,
+                        device_id,
+                      ))
+                      use #(domain, slug, net_name) <- result.try(
+                        build_domain_parts(conn, org_id, network_id),
+                      )
+                      use serial <- result.try(
+                        ctx.publish_in_tx(
+                          conn,
+                          now_unix(),
+                          principal.actor(who),
+                          publish.Widening,
+                          publish.Networks([#(slug, net_name)]),
+                        )
+                        |> result.map_error(publish_error),
+                      )
+                      Ok(EnrolledPublished(
+                        enrolled(device_id, network_id, domain, False),
+                        serial,
+                      ))
+                    }
+                  }
+                }
+              }
+            None -> {
+              use user_id <- result.try(ensure_identity(conn, cfg, owner))
+              let device_id = id.new()
+              use _ <- result.try(insert_device(
+                conn,
+                device_id,
+                org_id,
+                label,
+                user_id,
+              ))
+              use _ <- result.try(insert_device_key(
+                conn,
+                device_id,
+                nk,
+                nk_bytes,
+              ))
+              use _ <- result.try(insert_network_device(
+                conn,
+                network_id,
+                device_id,
+              ))
+              use #(domain, slug, net_name) <- result.try(build_domain_parts(
+                conn,
+                org_id,
+                network_id,
+              ))
+              use serial <- result.try(
+                ctx.publish_in_tx(
+                  conn,
+                  now_unix(),
+                  principal.actor(who),
+                  publish.Widening,
+                  publish.Networks([#(slug, net_name)]),
+                )
+                |> result.map_error(publish_error),
+              )
+              Ok(EnrolledPublished(
+                enrolled(device_id, network_id, domain, True),
+                serial,
+              ))
+            }
+          }
+        }
+      }
+    })
+  case outcome {
+    Ok(AlreadyMember(payload)) -> ok_json(json.object([#("result", payload)]))
+    Ok(EnrolledPublished(payload, serial)) -> {
+      ctx.published()
+      json.object([
+        #("ok", json.bool(True)),
+        #("soa_serial", json.int(serial)),
+        #("result", payload),
+      ])
+      |> json.to_string
+      |> wisp.json_response(200)
+    }
+    Error(response) -> response
+  }
 }
 
 fn existing_device_for_nk(
@@ -811,12 +987,12 @@ fn insert_network_device(
   }
 }
 
-/// `<network>.<org-slug>.<apex>` — the daemon's `DomainSet` target.
-fn build_domain(
+/// `<network>.<org-slug>.<apex>` plus `(org_slug, network_name)` for scoped publish.
+fn build_domain_parts(
   conn: Connection,
   org_id: String,
   network_id: String,
-) -> Result(String, Response) {
+) -> Result(#(String, String, String), Response) {
   use slug <- result.try(
     scalar_text(conn, "SELECT slug FROM orgs WHERE id = ?", [Text(org_id)]),
   )
@@ -827,13 +1003,15 @@ fn build_domain(
   )
   case model.read_meta(conn) {
     Ok(meta) ->
-      Ok(
+      Ok(#(
         net_name
-        <> "."
-        <> slug
-        <> "."
-        <> string.drop_end(name.to_string(meta.apex), 1),
-      )
+          <> "."
+          <> slug
+          <> "."
+          <> string.drop_end(name.to_string(meta.apex), 1),
+        slug,
+        net_name,
+      ))
     Error(_) -> Error(db_error())
   }
 }

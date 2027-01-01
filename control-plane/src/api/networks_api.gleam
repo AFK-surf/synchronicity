@@ -7,8 +7,9 @@ import api/auth_api.{type AuthContext, with_db}
 import api/browse_api.{type Browse}
 import api/cloud_writer
 import api/common.{
-  Admin, Member, audit, body_decoder, constraint_response, db_error, find_device,
-  find_network, ok_json, require_org, text_at, zone_mutation,
+  Admin, Member, audit, body_decoder, constraint_response, db_error,
+  device_networks, find_device, find_network, ok_json, require_org, text_at,
+  zone_mutation, zone_mutation_scoped,
 }
 import api/middleware.{error_json, now_unix}
 import api/reads.{type Reads}
@@ -68,30 +69,37 @@ pub fn create_network(
     True ->
       with_db(ctx, fn(conn) {
         use org_id, _ <- require_org(conn, slug, who, Admin)
-        zone_mutation(conn, ctx, who, publish.Widening, fn() {
-          let insert =
-            sqlite.exec(
-              conn,
-              "INSERT INTO networks (id, org_id, name, created_at)
+        zone_mutation(
+          conn,
+          ctx,
+          who,
+          publish.Widening,
+          publish.Networks([]),
+          fn() {
+            let insert =
+              sqlite.exec(
+                conn,
+                "INSERT INTO networks (id, org_id, name, created_at)
                VALUES (?, ?, ?, ?)",
-              [
-                Text(id.new()),
-                Text(org_id),
-                Text(network),
-                VInt(now_unix()),
-              ],
-            )
-          case insert {
-            Ok(_) -> {
-              let _ =
-                audit(conn, who, org_id, "network.create", [
-                  #("name", json.string(network)),
-                ])
-              Ok(json.object([#("name", json.string(network))]))
+                [
+                  Text(id.new()),
+                  Text(org_id),
+                  Text(network),
+                  VInt(now_unix()),
+                ],
+              )
+            case insert {
+              Ok(_) -> {
+                let _ =
+                  audit(conn, who, org_id, "network.create", [
+                    #("name", json.string(network)),
+                  ])
+                Ok(json.object([#("name", json.string(network))]))
+              }
+              Error(e) -> Error(constraint_response(e))
             }
-            Error(e) -> Error(constraint_response(e))
-          }
-        })
+          },
+        )
       })
   }
 }
@@ -132,13 +140,16 @@ pub fn network_detail(
              ORDER BY d.label, k.added_at",
             [Text(network_id)],
           )
-        let zone_status =
-          sqlite.query(
-            conn,
-            "SELECT coalesce(min(sig_expires_at), 0), coalesce(max(signed_at), 0)
-             FROM presigned_rrsets",
-            [],
-          )
+        let zone_status = case meta {
+          Ok(zone_meta) ->
+            sqlite.query(
+              conn,
+              "SELECT coalesce((SELECT min(sig_expires_at) FROM presigned_rrsets), 0),
+                      coalesce((SELECT signed_at FROM presigned_rrsets WHERE name = ? AND rtype = 6), 0)",
+              [Text(name.to_string(zone_meta.apex))],
+            )
+          Error(_) -> Ok([[VInt(0), VInt(0)]])
+        }
         case meta, devices, zone_status {
           Ok(zone_meta), Ok(device_rows), Ok([[VInt(expires), VInt(signed_at)]])
           ->
@@ -204,83 +215,91 @@ pub fn delete_network(
         case find_network(conn, org_id, network) {
           Error(Nil) -> error_json(404, "not_found", "no such network")
           Ok(network_id) ->
-            zone_mutation(conn, ctx, who, publish.Narrowing, fn() {
-              let work = {
-                // Join keys name this network and nothing else, so they go
-                // with it: a scope whose network is gone is not a narrower
-                // credential, it is a token that can never be used again.
-                use _ <- result.try(
-                  sqlite.exec(
-                    conn,
-                    "DELETE FROM api_keys WHERE network_id = ?",
-                    [Text(network_id)],
-                  ),
-                )
-                use _ <- result.try(
-                  sqlite.exec(
-                    conn,
-                    "DELETE FROM network_devices WHERE network_id = ?",
-                    [Text(network_id)],
-                  ),
-                )
-                // The metering heartbeat's row is a child of the network and
-                // foreign keys are on, so it leaves before its parent — the
-                // same order every other child here follows. Without this the
-                // delete fails with an unmapped constraint error, and any
-                // network the fleet has ever heartbeated for becomes
-                // permanently undeletable.
-                use _ <- result.try(
-                  sqlite.exec(
-                    conn,
-                    "DELETE FROM network_hosting_status WHERE network_id = ?",
-                    [Text(network_id)],
-                  ),
-                )
-                // Deleting a hosted network is an offboarding: the bytes in
-                // the bucket outlive the row, so the instruction to collect
-                // them has to as well. `DO NOTHING` because a network deleted
-                // *during* its hold already has a clock running and must not
-                // have it restarted.
-                //
-                // The owning data plane is copied onto the queue row in the
-                // same statement, and this is the path where that matters
-                // most: in a moment there will be no `networks` row left to
-                // read it from, and a queue entry naming no owner is one no
-                // data plane sweeps (migration v14).
-                use hosted <- result.try(is_hosted(conn, network_id))
-                use _ <- result.try(case hosted {
-                  False -> Ok(Nil)
-                  True ->
+            zone_mutation(
+              conn,
+              ctx,
+              who,
+              publish.Narrowing,
+              publish.Networks([#(slug, network)]),
+              fn() {
+                let work = {
+                  // Join keys name this network and nothing else, so they go
+                  // with it: a scope whose network is gone is not a narrower
+                  // credential, it is a token that can never be used again.
+                  use _ <- result.try(
                     sqlite.exec(
                       conn,
-                      "INSERT INTO cloud_collect_queue
+                      "DELETE FROM api_keys WHERE network_id = ?",
+                      [Text(network_id)],
+                    ),
+                  )
+                  use _ <- result.try(
+                    sqlite.exec(
+                      conn,
+                      "DELETE FROM network_devices WHERE network_id = ?",
+                      [Text(network_id)],
+                    ),
+                  )
+                  // The metering heartbeat's row is a child of the network and
+                  // foreign keys are on, so it leaves before its parent — the
+                  // same order every other child here follows. Without this the
+                  // delete fails with an unmapped constraint error, and any
+                  // network the fleet has ever heartbeated for becomes
+                  // permanently undeletable.
+                  use _ <- result.try(
+                    sqlite.exec(
+                      conn,
+                      "DELETE FROM network_hosting_status WHERE network_id = ?",
+                      [Text(network_id)],
+                    ),
+                  )
+                  // Deleting a hosted network is an offboarding: the bytes in
+                  // the bucket outlive the row, so the instruction to collect
+                  // them has to as well. `DO NOTHING` because a network deleted
+                  // *during* its hold already has a clock running and must not
+                  // have it restarted.
+                  //
+                  // The owning data plane is copied onto the queue row in the
+                  // same statement, and this is the path where that matters
+                  // most: in a moment there will be no `networks` row left to
+                  // read it from, and a queue entry naming no owner is one no
+                  // data plane sweeps (migration v14).
+                  use hosted <- result.try(is_hosted(conn, network_id))
+                  use _ <- result.try(case hosted {
+                    False -> Ok(Nil)
+                    True ->
+                      sqlite.exec(
+                        conn,
+                        "INSERT INTO cloud_collect_queue
                          (org_slug, network_name, disabled_at, dp_id)
                        SELECT ?1, ?2, ?3, n.cloud_dp_id
                        FROM networks n WHERE n.id = ?4
                        ON CONFLICT (org_slug, network_name) DO NOTHING",
-                      [
-                        Text(slug),
-                        Text(network),
-                        VInt(now_unix()),
-                        Text(network_id),
-                      ],
-                    )
-                    |> result.replace(Nil)
-                })
-                use _ <- result.try(
-                  sqlite.exec(conn, "DELETE FROM networks WHERE id = ?", [
-                    Text(network_id),
-                  ]),
-                )
-                audit(conn, who, org_id, "network.delete", [
-                  #("name", json.string(network)),
-                ])
-              }
-              case work {
-                Ok(Nil) -> Ok(json.object([#("deleted", json.string(network))]))
-                Error(e) -> Error(constraint_response(e))
-              }
-            })
+                        [
+                          Text(slug),
+                          Text(network),
+                          VInt(now_unix()),
+                          Text(network_id),
+                        ],
+                      )
+                      |> result.replace(Nil)
+                  })
+                  use _ <- result.try(
+                    sqlite.exec(conn, "DELETE FROM networks WHERE id = ?", [
+                      Text(network_id),
+                    ]),
+                  )
+                  audit(conn, who, org_id, "network.delete", [
+                    #("name", json.string(network)),
+                  ])
+                }
+                case work {
+                  Ok(Nil) ->
+                    Ok(json.object([#("deleted", json.string(network))]))
+                  Error(e) -> Error(constraint_response(e))
+                }
+              },
+            )
         }
       })
   }
@@ -347,7 +366,7 @@ pub fn set_cloud_hosting(
           False -> #(publish.Narrowing, 0, "cloud-hosting.disable")
         }
         let response =
-          zone_mutation(conn, ctx, who, change, fn() {
+          zone_mutation_scoped(conn, ctx, who, change, fn() {
             let work = {
               // Read before the write: whether this network was *actually*
               // hosted a moment ago is what decides whether there is anything
@@ -406,8 +425,8 @@ pub fn set_cloud_hosting(
                   |> result.replace(Nil)
                 False, False -> Ok(Nil)
               })
-              use removed <- result.try(case enabled {
-                True -> Ok(0)
+              use #(removed, retired_targets) <- result.try(case enabled {
+                True -> Ok(#(0, []))
                 False -> retire_hosted_devices(conn, network_id)
               })
               // Placement, in the transaction that switches hosting on. It runs
@@ -438,14 +457,15 @@ pub fn set_cloud_hosting(
                   }),
                 ]),
               )
-              Ok(#(removed, placed))
+              let targets = [#(slug, network), ..retired_targets] |> list.unique
+              Ok(#(removed, placed, targets))
             }
             case work {
               // `data_plane: null` on an enable is the one answer a caller has
               // to act on: hosting is on, and no data plane will pick the
               // network up until the deployment registers one.
-              Ok(#(removed, placed)) ->
-                Ok(
+              Ok(#(removed, placed, targets)) ->
+                Ok(#(
                   json.object([
                     #("enabled", json.bool(enabled)),
                     #("devices_removed", json.int(removed)),
@@ -454,7 +474,8 @@ pub fn set_cloud_hosting(
                       Error(Nil) -> json.null()
                     }),
                   ]),
-                )
+                  publish.Networks(targets),
+                ))
               Error(e) -> Error(constraint_response(e))
             }
           })
@@ -520,7 +541,7 @@ fn is_hosted(
 fn retire_hosted_devices(
   conn: Connection,
   network_id: String,
-) -> Result(Int, sqlite.Error) {
+) -> Result(#(Int, List(#(String, String))), sqlite.Error) {
   use rows <- result.try(
     sqlite.query(
       conn,
@@ -532,8 +553,9 @@ fn retire_hosted_devices(
     ),
   )
   let hosted = list.map(rows, fn(row) { text_at(row, 0) })
-  use _ <- result.try(
-    list.try_fold(hosted, Nil, fn(_, device_id) {
+  use affected <- result.try(
+    list.try_fold(hosted, [], fn(acc, device_id) {
+      use nets <- result.try(device_networks(conn, device_id))
       // The same three deletes, in the same order, that `devices_api` uses to
       // remove a device: assignments, then keys, then the row the two
       // reference.
@@ -547,11 +569,13 @@ fn retire_hosted_devices(
           Text(device_id),
         ]),
       )
-      sqlite.exec(conn, "DELETE FROM devices WHERE id = ?", [Text(device_id)])
-      |> result.replace(Nil)
+      use _ <- result.try(
+        sqlite.exec(conn, "DELETE FROM devices WHERE id = ?", [Text(device_id)]),
+      )
+      Ok(list.append(nets, acc))
     }),
   )
-  Ok(list.length(hosted))
+  Ok(#(list.length(hosted), list.unique(affected)))
 }
 
 // -- assignment -------------------------------------------------------------
@@ -611,91 +635,98 @@ pub fn join_device(
         case common.check_join_target(conn, slug, network, who) {
           Error(refusal) -> refusal
           Ok(#(org_id, network_id)) ->
-            zone_mutation(conn, ctx, who, publish.Widening, fn() {
-              // The label has to be free *in this network*; two devices under
-              // one label is what the trigger and the zone build refuse next,
-              // and saying so here is what makes the refusal readable.
-              let clash =
-                sqlite.query(
-                  conn,
-                  "SELECT 1 FROM network_devices nd
+            zone_mutation(
+              conn,
+              ctx,
+              who,
+              publish.Widening,
+              publish.Networks([#(slug, network)]),
+              fn() {
+                // The label has to be free *in this network*; two devices under
+                // one label is what the trigger and the zone build refuse next,
+                // and saying so here is what makes the refusal readable.
+                let clash =
+                  sqlite.query(
+                    conn,
+                    "SELECT 1 FROM network_devices nd
                    JOIN devices d ON d.id = nd.device_id
                    WHERE nd.network_id = ? AND d.label = ?",
-                  [Text(network_id), Text(label)],
-                )
-              case clash {
-                Error(_) -> Error(db_error())
-                Ok([_, ..]) ->
-                  Error(error_json(
-                    409,
-                    "conflict",
-                    "a device labeled '"
-                      <> label
-                      <> "' is already in this network",
-                  ))
-                Ok([]) -> {
-                  let device_id = id.new()
-                  let work = {
-                    use _ <- result.try(
-                      sqlite.exec(
-                        conn,
-                        "INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?)",
-                        [
-                          Text(device_id),
-                          Text(org_id),
-                          Text(label),
-                          sqlite.text_or_null(relay),
-                          sqlite.text_or_null(addr),
-                          Text(who.user_id),
-                          VInt(now_unix()),
-                        ],
-                      ),
-                    )
-                    use _ <- result.try(
-                      sqlite.exec(
-                        conn,
-                        "INSERT INTO device_keys
-                         VALUES (?, ?, ?, ?, 'active', ?, NULL)",
-                        [
-                          Text(id.new()),
-                          Text(device_id),
-                          Text(nk),
-                          Blob(nk_bytes),
-                          VInt(now_unix()),
-                        ],
-                      ),
-                    )
-                    use _ <- result.try(
-                      sqlite.exec(
-                        conn,
-                        "INSERT INTO network_devices VALUES (?, ?, ?)",
-                        [
-                          Text(network_id),
-                          Text(device_id),
-                          VInt(now_unix()),
-                        ],
-                      ),
-                    )
-                    audit(conn, who, org_id, "network.join", [
-                      #("network", json.string(network)),
-                      #("label", json.string(label)),
-                      #("nk", json.string(nk)),
-                    ])
-                  }
-                  case work {
-                    Ok(Nil) ->
-                      Ok(
-                        json.object([
-                          #("device_id", json.string(device_id)),
-                          #("label", json.string(label)),
-                          #("network", json.string(network)),
-                        ]),
+                    [Text(network_id), Text(label)],
+                  )
+                case clash {
+                  Error(_) -> Error(db_error())
+                  Ok([_, ..]) ->
+                    Error(error_json(
+                      409,
+                      "conflict",
+                      "a device labeled '"
+                        <> label
+                        <> "' is already in this network",
+                    ))
+                  Ok([]) -> {
+                    let device_id = id.new()
+                    let work = {
+                      use _ <- result.try(
+                        sqlite.exec(
+                          conn,
+                          "INSERT INTO devices VALUES (?, ?, ?, ?, ?, ?, ?)",
+                          [
+                            Text(device_id),
+                            Text(org_id),
+                            Text(label),
+                            sqlite.text_or_null(relay),
+                            sqlite.text_or_null(addr),
+                            Text(who.user_id),
+                            VInt(now_unix()),
+                          ],
+                        ),
                       )
-                    Error(e) -> Error(constraint_response(e))
+                      use _ <- result.try(
+                        sqlite.exec(
+                          conn,
+                          "INSERT INTO device_keys
+                         VALUES (?, ?, ?, ?, 'active', ?, NULL)",
+                          [
+                            Text(id.new()),
+                            Text(device_id),
+                            Text(nk),
+                            Blob(nk_bytes),
+                            VInt(now_unix()),
+                          ],
+                        ),
+                      )
+                      use _ <- result.try(
+                        sqlite.exec(
+                          conn,
+                          "INSERT INTO network_devices VALUES (?, ?, ?)",
+                          [
+                            Text(network_id),
+                            Text(device_id),
+                            VInt(now_unix()),
+                          ],
+                        ),
+                      )
+                      audit(conn, who, org_id, "network.join", [
+                        #("network", json.string(network)),
+                        #("label", json.string(label)),
+                        #("nk", json.string(nk)),
+                      ])
+                    }
+                    case work {
+                      Ok(Nil) ->
+                        Ok(
+                          json.object([
+                            #("device_id", json.string(device_id)),
+                            #("label", json.string(label)),
+                            #("network", json.string(network)),
+                          ]),
+                        )
+                      Error(e) -> Error(constraint_response(e))
+                    }
                   }
                 }
-              }
-            })
+              },
+            )
         }
       })
   }
@@ -732,45 +763,55 @@ pub fn assign_device(
       Error(Nil), _ -> error_json(404, "not_found", "no such network")
       _, Error(Nil) -> error_json(404, "not_found", "no such device")
       Ok(network_id), Ok(label) ->
-        zone_mutation(conn, ctx, who, publish.Widening, fn() {
-          // App-level label check first for a friendly message; the trigger
-          // and zone build re-verify.
-          let clash =
-            sqlite.query(
-              conn,
-              "SELECT 1 FROM network_devices nd JOIN devices d ON d.id = nd.device_id
+        zone_mutation(
+          conn,
+          ctx,
+          who,
+          publish.Widening,
+          publish.Networks([#(slug, network)]),
+          fn() {
+            // App-level label check first for a friendly message; the trigger
+            // and zone build re-verify.
+            let clash =
+              sqlite.query(
+                conn,
+                "SELECT 1 FROM network_devices nd JOIN devices d ON d.id = nd.device_id
                WHERE nd.network_id = ? AND d.label = ? AND d.id != ?",
-              [Text(network_id), Text(label), Text(device_id)],
-            )
-          case clash {
-            Ok([_, ..]) ->
-              Error(error_json(
-                409,
-                "conflict",
-                "a device labeled '" <> label <> "' is already in this network",
-              ))
-            Ok([]) -> {
-              let work = {
-                use _ <- result.try(
-                  sqlite.exec(
-                    conn,
-                    "INSERT INTO network_devices VALUES (?, ?, ?)",
-                    [Text(network_id), Text(device_id), VInt(now_unix())],
-                  ),
-                )
-                audit(conn, who, org_id, "network.assign", [
-                  #("network", json.string(network)),
-                  #("label", json.string(label)),
-                ])
+                [Text(network_id), Text(label), Text(device_id)],
+              )
+            case clash {
+              Ok([_, ..]) ->
+                Error(error_json(
+                  409,
+                  "conflict",
+                  "a device labeled '"
+                    <> label
+                    <> "' is already in this network",
+                ))
+              Ok([]) -> {
+                let work = {
+                  use _ <- result.try(
+                    sqlite.exec(
+                      conn,
+                      "INSERT INTO network_devices VALUES (?, ?, ?)",
+                      [Text(network_id), Text(device_id), VInt(now_unix())],
+                    ),
+                  )
+                  audit(conn, who, org_id, "network.assign", [
+                    #("network", json.string(network)),
+                    #("label", json.string(label)),
+                  ])
+                }
+                case work {
+                  Ok(Nil) ->
+                    Ok(json.object([#("assigned", json.string(label))]))
+                  Error(e) -> Error(constraint_response(e))
+                }
               }
-              case work {
-                Ok(Nil) -> Ok(json.object([#("assigned", json.string(label))]))
-                Error(e) -> Error(constraint_response(e))
-              }
+              Error(_) -> Error(db_error())
             }
-            Error(_) -> Error(db_error())
-          }
-        })
+          },
+        )
     }
   })
 }
@@ -787,25 +828,32 @@ pub fn unassign_device(
     case find_network(conn, org_id, network) {
       Error(Nil) -> error_json(404, "not_found", "no such network")
       Ok(network_id) ->
-        zone_mutation(conn, ctx, who, publish.Narrowing, fn() {
-          let delete =
-            sqlite.exec(
-              conn,
-              "DELETE FROM network_devices WHERE network_id = ? AND device_id = ?",
-              [Text(network_id), Text(device_id)],
-            )
-          case delete {
-            Ok(sqlite.Done(1, _)) -> {
-              let _ =
-                audit(conn, who, org_id, "network.unassign", [
-                  #("device", json.string(device_id)),
-                ])
-              Ok(json.object([#("unassigned", json.string(device_id))]))
+        zone_mutation(
+          conn,
+          ctx,
+          who,
+          publish.Narrowing,
+          publish.Networks([#(slug, network)]),
+          fn() {
+            let delete =
+              sqlite.exec(
+                conn,
+                "DELETE FROM network_devices WHERE network_id = ? AND device_id = ?",
+                [Text(network_id), Text(device_id)],
+              )
+            case delete {
+              Ok(sqlite.Done(1, _)) -> {
+                let _ =
+                  audit(conn, who, org_id, "network.unassign", [
+                    #("device", json.string(device_id)),
+                  ])
+                Ok(json.object([#("unassigned", json.string(device_id))]))
+              }
+              Ok(_) -> Error(error_json(404, "not_found", "not assigned"))
+              Error(e) -> Error(constraint_response(e))
             }
-            Ok(_) -> Error(error_json(404, "not_found", "not assigned"))
-            Error(e) -> Error(constraint_response(e))
-          }
-        })
+          },
+        )
     }
   })
 }

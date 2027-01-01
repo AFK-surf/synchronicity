@@ -7,6 +7,7 @@ import api/common
 import api/middleware
 import api/reads.{type Reads}
 import auth/principal.{type Principal}
+import exception
 import gleam/dynamic/decode
 import gleam/json
 import gleam/result
@@ -108,10 +109,13 @@ fn mutate(
       // Bound anonymous-to-the-tunnel pressure per network, not per device key.
       let holder = "delegates:" <> network_id
       case cloud_writer.claim_slot(registry, holder) {
-        False ->
+        Error(Nil) ->
           middleware.error_json(429, "busy", "too many delegation requests")
-        True -> {
-          let response = case
+        Ok(lease) -> {
+          use <- exception.defer(fn() {
+            cloud_writer.release_slot(registry, lease)
+          })
+          case
             cloud_writer.pick(cloud_writer.sessions_for(registry, network_id))
           {
             Error(_) ->
@@ -147,8 +151,6 @@ fn mutate(
                   )
               }
           }
-          cloud_writer.release_slot(registry, holder)
-          response
         }
       }
     }

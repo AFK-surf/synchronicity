@@ -345,7 +345,7 @@ fn prepare_primary(cfg: Config) -> Result(keys.Csk, String) {
   // device added, a network created, a key promoted — still goes through
   // `publish_in_tx` and is still refused under an unlogged key.
   use _ <- result.try(
-    publish.publish_resign(conn, csk, now_unix(), "system:boot")
+    publish.publish_boot(conn, csk, now_unix(), "system:boot")
     |> result.map_error(fn(e) { "publishing zone: " <> string.inspect(e) }),
   )
   sqlite.close(conn)
@@ -542,8 +542,8 @@ fn serve_primary(cfg: Config) -> Result(Nil, String) {
       mail,
       option.map(cfg.google, fn(pair) { google.provider(pair.0, pair.1) }),
       option.map(cfg.github, fn(pair) { github.provider(pair.0, pair.1) }),
-      fn(conn, now, actor, change) {
-        publish.publish_in_tx(conn, csk, now, actor, change)
+      fn(conn, now, actor, change, scope) {
+        publish.publish_scoped_in_tx(conn, csk, now, actor, change, scope)
       },
       // Serve mode: commit is publication; there is nobody to nudge.
       fn() { Nil },
@@ -681,7 +681,7 @@ fn serve_external(
       option.map(cfg.github, fn(pair) { github.provider(pair.0, pair.1) }),
       // External mode gates at the render, not at the publish: the
       // reconciler holds membership TXT back while a live key is unlogged.
-      fn(conn, now, actor, _change) {
+      fn(conn, now, actor, _change, _scope) {
         publish.publish_external_in_tx(conn, now, actor)
       },
       // After commit: nudge the reconciler, so a mutation reaches the

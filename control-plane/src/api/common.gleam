@@ -276,13 +276,29 @@ pub fn zone_mutation(
   ctx: AuthContext,
   who: Principal,
   change: publish.Change,
+  scope: publish.Scope,
   work: fn() -> Result(Json, Response),
+) -> Response {
+  zone_mutation_scoped(conn, ctx, who, change, fn() {
+    use payload <- result.try(work())
+    Ok(#(payload, scope))
+  })
+}
+
+/// Variant of `zone_mutation` whose affected network scope is computed inside
+/// the `BEGIN IMMEDIATE` transaction (e.g. before deleting a device or org).
+pub fn zone_mutation_scoped(
+  conn: Connection,
+  ctx: AuthContext,
+  who: Principal,
+  change: publish.Change,
+  work: fn() -> Result(#(Json, publish.Scope), Response),
 ) -> Response {
   let outcome =
     transaction(conn, fn() {
-      use payload <- result.try(work())
+      use #(payload, scope) <- result.try(work())
       use serial <- result.try(
-        ctx.publish_in_tx(conn, now_unix(), principal.actor(who), change)
+        ctx.publish_in_tx(conn, now_unix(), principal.actor(who), change, scope)
         |> result.map_error(publish_error),
       )
       Ok(#(payload, serial))
@@ -304,7 +320,28 @@ pub fn zone_mutation(
   }
 }
 
-fn publish_error(e: publish.PublishError) -> Response {
+/// Returns the `(org_slug, network_name)` pairs a device currently belongs to.
+/// Call inside `BEGIN IMMEDIATE` before deleting/mutating the device so
+/// point incremental publishing updates exactly its affected owners.
+pub fn device_networks(
+  conn: Connection,
+  device_id: String,
+) -> Result(List(#(String, String)), sqlite.Error) {
+  use rows <- result.try(
+    sqlite.query(
+      conn,
+      "SELECT o.slug, n.name
+       FROM network_devices nd
+       JOIN networks n ON n.id = nd.network_id
+       JOIN orgs o ON o.id = n.org_id
+       WHERE nd.device_id = ?",
+      [Text(device_id)],
+    ),
+  )
+  Ok(list.map(rows, fn(row) { #(text_at(row, 0), text_at(row, 1)) }))
+}
+
+pub fn publish_error(e: publish.PublishError) -> Response {
   case e {
     publish.Build(build_error) -> {
       let #(code, message) = build_refusal(build_error)
@@ -379,6 +416,14 @@ pub fn build_refusal(e: build.BuildError) -> #(String, String) {
     build.InvalidHint(_) -> #(
       "bad_hint",
       "a relay or addr hint carries whitespace, a quote, or more than 255 characters — it would change the shape of the membership record it sits in",
+    )
+    build.RecordTooLarge(owner, bytes) -> #(
+      "rrset_too_large",
+      "signed TXT RRset for "
+        <> owner
+        <> " ("
+        <> int.to_string(bytes)
+        <> " bytes) exceeds the 65000-byte TCP DNS limit",
     )
   }
 }
