@@ -220,7 +220,7 @@ fn main() {
         }
         for lib in [
             "bcrypt", "ws2_32", "userenv", "iphlpapi", "psapi", "dbghelp", "ole32", "icu",
-            "advapi32",
+            "advapi32", "shell32",
         ] {
             println!("cargo:rustc-link-lib={lib}");
         }
