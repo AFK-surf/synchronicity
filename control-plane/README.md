@@ -575,7 +575,7 @@ would boot, serve, and pass every other check.
 
 ## Stack
 
-- **Backend**: Gleam on OTP 27 (pinned via `.tool-versions`, asdf).
+- **Backend**: Gleam on OTP 27 (pinned via `.tool-versions`, asdf) and Git for fetching dependencies.
   SQLite behind `csqlite/` — a small C port program speaking a framed
   stdio protocol, one OS process per connection, so the BEAM never loads
   SQLite (no NIFs; links against the system libsqlite3). Each worker

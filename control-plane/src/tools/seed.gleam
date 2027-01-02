@@ -4,6 +4,7 @@
 //// keys printed so e2e can assert on exact zone contents.
 
 import config.{type Config}
+import crypto_kit
 import dnssec/keys.{type Csk}
 import gleam/int
 import gleam/io
@@ -11,13 +12,8 @@ import gleam/result
 import gleam/string
 import store/sqlite.{type Connection}
 import thirtytwo
+import utc_time
 import zone/publish
-
-@external(erlang, "cp_sys_ffi", "now_unix")
-fn now_unix() -> Int
-
-@external(erlang, "cp_crypto_ffi", "ed25519_generate_public")
-fn ed25519_generate_public() -> BitArray
 
 /// Seeds the demo zone on an open, migrated primary connection and
 /// publishes it. The caller (controlplane's dispatch) owns the connection.
@@ -27,12 +23,15 @@ pub fn run(cfg: Config, conn: Connection, csk: Csk) -> Result(Nil, String) {
     publish.set_ns_hosts(conn, cfg.ns_hosts)
     |> result.map_error(fn(e) { "ns hosts: " <> string.inspect(e) }),
   )
-  let nk = fn() { thirtytwo.z_base_32_encode(ed25519_generate_public()) }
+  // Device keys (iroh NodeIds) must be real Ed25519 curve points.
+  let nk = fn() {
+    thirtytwo.z_base_32_encode(crypto_kit.ed25519_generate_key().0)
+  }
   let nas_active = nk()
   let nas_revoked = nk()
   let laptop_active = nk()
   let laptop_retiring = nk()
-  let now = int.to_string(now_unix())
+  let now = int.to_string(utc_time.now_seconds())
   // Literal-and-integer concatenation only — the script() contract.
   use _ <- result.try(
     sqlite.script(
@@ -97,7 +96,7 @@ pub fn run(cfg: Config, conn: Connection, csk: Csk) -> Result(Nil, String) {
     "retiring",
   ))
   use serial <- result.try(
-    publish.publish(conn, csk, now_unix(), "system:seed")
+    publish.publish(conn, csk, utc_time.now_seconds(), "system:seed")
     |> result.map_error(fn(e) { "publishing: " <> string.inspect(e) }),
   )
   io.println("seeded domain=prod.acme." <> cfg.base_domain)
@@ -122,7 +121,7 @@ fn add_key(
     sqlite.Text(z32),
     sqlite.Blob(unwrap_nk(z32)),
     sqlite.Text(state),
-    sqlite.Int(now_unix()),
+    sqlite.Int(utc_time.now_seconds()),
   ])
   |> result.map_error(fn(e) { "seeding key: " <> string.inspect(e) })
   |> result.replace(Nil)

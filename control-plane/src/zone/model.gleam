@@ -3,11 +3,11 @@
 //// Everything downstream (build, sign, serve) is pure functions of this.
 
 import config
+import crypto_kit
 import dns/name.{type Name}
 import dns/rdata
 import dnssec/keys
 import gleam/bit_array
-import gleam/crypto
 import gleam/dict
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -162,7 +162,7 @@ fn live_keys(
           rdata.dnskey(keys.flags, keys.algorithm, incoming),
         ]
       }
-      Ok(list.map(rdatas, crypto.hash(crypto.Sha256, _)))
+      Ok(list.map(rdatas, crypto_kit.sha256))
     }
   }
 }

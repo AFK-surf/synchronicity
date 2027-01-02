@@ -6,6 +6,7 @@ import gleam/list
 import store/db
 import store/pool
 import store/sqlite.{Int as VInt, Text}
+import utc_time
 
 @external(erlang, "test_ffi", "rename")
 fn rename_file(from: String, to: String) -> Nil
@@ -219,9 +220,6 @@ fn resume_proc(pid: process.Pid) -> Nil
 @external(erlang, "cp_sys_ffi", "mailbox_len")
 fn mailbox_len() -> Int
 
-@external(erlang, "cp_sys_ffi", "monotonic_ms")
-fn monotonic_ms() -> Int
-
 pub fn try_with_connection_timeout_on_live_caller_does_not_leak_lease_test() {
   let path = tmp_db()
   ready_db(path)
@@ -430,13 +428,13 @@ pub fn cancelled_try_checkout_wakes_queued_blocking_waiter_immediately_test() {
 
   // While try_with_connection holds the slot, enqueue a blocking waiter.
   process.sleep(50)
-  let t0 = monotonic_ms()
+  let t0 = utc_time.monotonic_ms()
   let waiter_done = process.new_subject()
   let _ =
     process.spawn_unlinked(fn() {
       let res =
         pool.with_connection(p, fn(conn) { sqlite.query(conn, "SELECT 1", []) })
-      process.send(waiter_done, #(res, monotonic_ms() - t0))
+      process.send(waiter_done, #(res, utc_time.monotonic_ms() - t0))
     })
 
   assert process.receive(try_done, 2000) == Ok(Error(sqlite.RpcTimeout))

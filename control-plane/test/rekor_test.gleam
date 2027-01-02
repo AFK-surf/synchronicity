@@ -2227,3 +2227,13 @@ pub fn the_gate_refuses_a_spelling_it_does_not_recognise_test() {
   })
   fixtures.gate_disarmed()
 }
+
+pub fn trusted_root_validity_matches_client_time_conventions_test() {
+  assert trusted_root.parse_rfc3339("1969-12-31T23:59:59.999Z") == Ok(-1)
+  assert trusted_root.parse_rfc3339("1970-01-01T01:00:00+01:00") == Ok(0)
+  assert trusted_root.parse_rfc3339("1970-01-01T00:00:00") == Ok(0)
+  assert trusted_root.parse_rfc3339("2016-12-31T23:59:60.5z")
+    == Ok(1_483_228_800)
+  assert trusted_root.parse_rfc3339("2016-12-31T23:59:61Z") == Error(Nil)
+  assert trusted_root.parse_rfc3339("2026-02-31T00:00:00Z") == Error(Nil)
+}

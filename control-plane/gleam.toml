@@ -4,6 +4,8 @@ target = "erlang"
 description = "Managed control plane for synchronicity: authoritative DNSSEC-signed membership zones + dashboard"
 
 [dependencies]
+crypto_kit = { git = "https://github.com/AFK-surf/gleam-libs.git", ref = "crypto_kit-v0.1.0", path = "packages/crypto_kit" }
+utc_time = { git = "https://github.com/AFK-surf/gleam-libs.git", ref = "utc_time-v0.1.0", path = "packages/utc_time" }
 gleam_stdlib = ">= 0.44.0 and < 2.0.0"
 gleam_erlang = ">= 0.34.0 and < 2.0.0"
 gleam_otp = ">= 0.16.0 and < 2.0.0"

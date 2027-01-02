@@ -3,10 +3,10 @@
 //// line. The private scalar lives in a flat key file on the primary's
 //// disk and never enters the database, so replication never carries it.
 
+import crypto_kit
 import dns/name.{type Name}
 import dns/rdata
 import gleam/bit_array
-import gleam/crypto
 import gleam/int
 import gleam/list
 import gleam/result
@@ -64,10 +64,7 @@ fn tag_fold(bytes: BitArray, index: Int, acc: Int) -> Int {
 /// implementation of the digest, so the publisher and the reader cannot come
 /// to different answers about the same delegation.
 pub fn ds_digest(apex: Name, dnskey_rdata: BitArray) -> BitArray {
-  crypto.hash(
-    crypto.Sha256,
-    bit_array.concat([name.encode(apex), dnskey_rdata]),
-  )
+  crypto_kit.sha256(bit_array.concat([name.encode(apex), dnskey_rdata]))
 }
 
 /// The same over SHA-384 — RFC 4509 digest type 4.
@@ -78,10 +75,7 @@ pub fn ds_digest(apex: Name, dnskey_rdata: BitArray) -> BitArray {
 /// against `ds_digest`'s 32 bytes can only ever be false, which made every
 /// such zone unpublishable rather than merely unusual.
 pub fn ds_digest_384(apex: Name, dnskey_rdata: BitArray) -> BitArray {
-  crypto.hash(
-    crypto.Sha384,
-    bit_array.concat([name.encode(apex), dnskey_rdata]),
-  )
+  crypto_kit.sha384(bit_array.concat([name.encode(apex), dnskey_rdata]))
 }
 
 /// The DS record for the parent zone, presentation form. Takes the public
@@ -105,7 +99,7 @@ pub fn ds_fields(apex: Name, public: BitArray) -> String {
   <> " "
   <> int.to_string(algorithm)
   <> " 2 "
-  <> string.lowercase(bit_array.base16_encode(ds_digest(apex, rd)))
+  <> crypto_kit.hex_encode(ds_digest(apex, rd))
 }
 
 /// The trust-anchor line, in the exact file syntax the synchronicity

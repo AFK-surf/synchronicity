@@ -17,6 +17,7 @@ import provider/provider
 import store/db
 import store/migrate
 import store/sqlite.{Int as VInt}
+import utc_time
 import util/id
 import zone/build
 import zone/model.{type ZoneInput, Member, NsHost, TxtName, ZoneInput, ZoneMeta}
@@ -630,9 +631,9 @@ pub fn asking_a_fleet_does_not_multiply_the_wait_test() {
       session("node-" <> int.to_string(n), "n" <> int.to_string(n) <> "@x")
     })
 
-  let started = monotonic_ms()
+  let started = utc_time.monotonic_ms()
   let answers = agent.ask_all_within(fleet, agent.Replication, budget)
-  let elapsed = monotonic_ms() - started
+  let elapsed = utc_time.monotonic_ms() - started
 
   assert list.length(answers) == 40
   // Laid end to end this would be 16 seconds. The deadline is what makes the
@@ -658,9 +659,9 @@ pub fn an_outdated_fleet_does_not_eat_the_asked_nodes_window_test() {
     })
   let fleet = list.append(old, [session("new", "new@x")])
 
-  let started = monotonic_ms()
+  let started = utc_time.monotonic_ms()
   let answers = agent.ask_all_within(fleet, agent.Replication, budget)
-  let elapsed = monotonic_ms() - started
+  let elapsed = utc_time.monotonic_ms() - started
 
   // The 99 are refused without a frame, and the one that was asked is wedged
   // — so the call spends essentially the whole window on that one node.
@@ -674,9 +675,6 @@ pub fn an_outdated_fleet_does_not_eat_the_asked_nodes_window_test() {
     })
   assert list.length(outdated) == 99
 }
-
-@external(erlang, "cp_sys_ffi", "monotonic_ms")
-fn monotonic_ms() -> Int
 
 @external(erlang, "cp_sys_ffi", "mailbox_len")
 fn mailbox_len() -> Int

@@ -38,9 +38,9 @@
 //// `a_chain_the_control_plane_collected_walks_under_this_validator`, which
 //// runs `chain::validate` over exactly those bytes.
 
+import crypto_kit
 import dns/name.{type Name}
 import dnssec/keys
-import gleam/crypto
 import gleam/list
 import gleam/option.{None, Some}
 import gleam/result
@@ -181,10 +181,10 @@ pub fn run(
   // The submission is a hashedrekord over the DSSE PAE: its digest, the DER
   // signature, and the certificate that names the signer and this zone.
   let digest =
-    crypto.hash(
-      crypto.Sha256,
-      statement.pae(statement.dsse_payload_type, statement_bytes),
-    )
+    crypto_kit.sha256(statement.pae(
+      statement.dsse_payload_type,
+      statement_bytes,
+    ))
   let sub = Submission(digest, signature, certificate)
   use logged <- result.try(log.submit(sub) |> result.map_error(LogUnavailable))
 
@@ -258,7 +258,7 @@ pub fn run(
         integrated_at: logged.integrated_at,
         verified_at: now,
         keys: list.map(subjects, fn(rdata) {
-          #(crypto.hash(crypto.Sha256, rdata), keys.key_tag(rdata))
+          #(crypto_kit.sha256(rdata), keys.key_tag(rdata))
         }),
       ),
     )
@@ -368,10 +368,10 @@ fn verify_entry(
   use Nil <- result.try(
     case
       digest
-      == crypto.hash(
-        crypto.Sha256,
-        statement.pae(statement.dsse_payload_type, record.statement),
-      )
+      == crypto_kit.sha256(statement.pae(
+        statement.dsse_payload_type,
+        record.statement,
+      ))
     {
       True -> Ok(Nil)
       False ->

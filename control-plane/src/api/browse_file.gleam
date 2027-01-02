@@ -43,9 +43,7 @@ import gleam/string
 import gleam/uri
 import mist
 import store/pool.{type Pool}
-
-@external(erlang, "cp_sys_ffi", "now_unix")
-fn now_unix() -> Int
+import utc_time
 
 /// What one download needs to know about itself: the path the filename in
 /// `Content-Disposition` comes from.
@@ -692,7 +690,7 @@ fn require_principal(
     middleware.Bearer(token) ->
       case
         pool.with_connection(db, fn(conn) {
-          api_key.authenticate_read(conn, token, now_unix())
+          api_key.authenticate_read(conn, token, utc_time.now_seconds())
         })
       {
         Ok(Ok(#(who, touch))) -> {
@@ -737,7 +735,7 @@ fn require_session(
     Ok(token) ->
       case
         pool.with_connection(db, fn(conn) {
-          session.get_read(conn, token, now_unix())
+          session.get_read(conn, token, utc_time.now_seconds())
         })
       {
         Ok(Ok(#(live, touch))) ->
@@ -747,12 +745,17 @@ fn require_session(
               next(Principal(live.user_id, Cookie(live.csrf)))
             }
             _ ->
-              case request.get_header(req, "x-csrf") {
-                Ok(header) if header == live.csrf -> {
+              case
+                middleware.valid_csrf(
+                  request.get_header(req, "x-csrf"),
+                  live.csrf,
+                )
+              {
+                True -> {
                   middleware.touch_advisory(writes, touch)
                   next(Principal(live.user_id, Cookie(live.csrf)))
                 }
-                _ -> refused(403, "csrf: missing or wrong x-csrf header")
+                False -> refused(403, "csrf: missing or wrong x-csrf header")
               }
           }
         Ok(Error(Nil)) -> refused(401, "session expired")

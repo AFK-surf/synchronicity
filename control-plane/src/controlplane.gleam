@@ -67,6 +67,7 @@ import store/migrate
 import store/pool
 import store/sqlite
 import tools/seed
+import utc_time
 import util/id
 import wisp/wisp_mist
 import zone/model
@@ -74,9 +75,6 @@ import zone/publish
 
 @external(erlang, "cp_sys_ffi", "argv")
 fn argv() -> List(String)
-
-@external(erlang, "cp_sys_ffi", "now_unix")
-fn now_unix() -> Int
 
 @external(erlang, "erlang", "halt")
 fn halt(code: Int) -> Nil
@@ -216,7 +214,7 @@ fn rekor_publish(
   use #(apex, signing_zone) <- result.try(ceremony_zones(cfg))
   use csk <- result.try(keys.load(key_file))
   use conn <- result.try(open_primary_db(cfg))
-  let now = now_unix()
+  let now = utc_time.now_seconds()
   // Which shard to submit to comes out of the trusted root this build ships.
   // A ceremony run after Sigstore opens the next shard needs a deploy — or
   // CP_REKOR_URL and CP_REKOR_KEY, which name a log outright — and says so
@@ -310,7 +308,13 @@ fn adopt_serve() -> Result(Nil, String) {
   use csk <- result.try(keys.load(cfg.key_file))
   use conn <- result.try(open_primary_db(cfg))
   let converted =
-    publish.adopt_serve(conn, cfg.base_domain, csk, cfg.ns_hosts, now_unix())
+    publish.adopt_serve(
+      conn,
+      cfg.base_domain,
+      csk,
+      cfg.ns_hosts,
+      utc_time.now_seconds(),
+    )
   sqlite.close(conn)
   use _ <- result.try(converted)
   io.println(
@@ -345,7 +349,7 @@ fn prepare_primary(cfg: Config) -> Result(keys.Csk, String) {
   // device added, a network created, a key promoted — still goes through
   // `publish_in_tx` and is still refused under an unlogged key.
   use _ <- result.try(
-    publish.publish_boot(conn, csk, now_unix(), "system:boot")
+    publish.publish_boot(conn, csk, utc_time.now_seconds(), "system:boot")
     |> result.map_error(fn(e) { "publishing zone: " <> string.inspect(e) }),
   )
   sqlite.close(conn)
@@ -644,7 +648,7 @@ fn serve_external(
     use conn <- result.try(open_primary_db(cfg))
     use Nil <- result.try(publish.ensure_meta_external(conn, cfg.base_domain))
     use _ <- result.try(
-      publish.publish_external(conn, now_unix(), "system:boot")
+      publish.publish_external(conn, utc_time.now_seconds(), "system:boot")
       |> result.map_error(fn(e) { "publishing zone: " <> string.inspect(e) }),
     )
     sqlite.close(conn)
@@ -842,7 +846,7 @@ fn seed_admin(email: String) -> Result(Nil, String) {
   use cfg <- result.try(config.load())
   use conn <- result.try(open_primary_db(cfg))
   use token <- result.try(
-    magic.create_token(conn, email, now_unix())
+    magic.create_token(conn, email, utc_time.now_seconds())
     |> result.map_error(fn(e) { "creating token: " <> string.inspect(e) }),
   )
   io.println(
@@ -877,7 +881,7 @@ fn dataplane_key_mint(
   expires_in: String,
 ) -> Result(Nil, String) {
   use cfg <- result.try(config.load())
-  let now = now_unix()
+  let now = utc_time.now_seconds()
   // Parsed before the database is opened: a typo in the flag should not cost
   // an open connection and a csqlite process nobody closes.
   use expires_at <- result.try(case expires_in {
@@ -970,7 +974,7 @@ fn dataplane_key_mint(
 fn dataplane_register(dp_id: String) -> Result(Nil, String) {
   use cfg <- result.try(config.load())
   use conn <- result.try(open_primary_db(cfg))
-  let now = now_unix()
+  let now = utc_time.now_seconds()
   // Asked before the insert so a repeat says what happened rather than
   // reporting a UNIQUE violation at an operator. The registry is not a
   // hot path and the race is a human running one command twice.
@@ -1085,7 +1089,7 @@ fn dataplane_assign(
 ) -> Result(Nil, String) {
   use cfg <- result.try(config.load())
   use conn <- result.try(open_primary_db(cfg))
-  let now = now_unix()
+  let now = utc_time.now_seconds()
   use known <- result.try(
     dataplane.exists(conn, dp_id)
     |> result.map_error(fn(e) { "reading the fleet: " <> string.inspect(e) }),
@@ -1196,7 +1200,7 @@ fn zone_key_stage(
       conn,
       csk,
       incoming.public,
-      now_unix(),
+      utc_time.now_seconds(),
       "zone-key stage",
     )
   {
@@ -1239,7 +1243,14 @@ fn zone_key_promote(
   )
   use csk <- result.try(keys.load(key_file))
   use conn <- result.try(open_primary_db(cfg))
-  case publish.promote_incoming(conn, csk, now_unix(), "zone-key promote") {
+  case
+    publish.promote_incoming(
+      conn,
+      csk,
+      utc_time.now_seconds(),
+      "zone-key promote",
+    )
+  {
     Ok(_) -> {
       io.println("; promoted: the zone is now signed by this key, and the")
       io.println("; outgoing key has left the DNSKEY RRset.")

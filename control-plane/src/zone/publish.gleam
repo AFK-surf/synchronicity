@@ -5,13 +5,13 @@
 //// targeted deletes; boot, periodic resign, `adopt_serve`, and key rollover
 //// perform a full re-sign and table replacement.
 
+import crypto_kit
 import dns/name.{type Name}
 import dns/rdata
 import dns/wire
 import dnssec/keys.{type Csk}
 import dnssec/sign
 import gleam/bit_array
-import gleam/crypto
 import gleam/dict.{type Dict}
 import gleam/int
 import gleam/list
@@ -241,11 +241,7 @@ fn emit(
   use Nil <- result.try(case gated {
     False -> Ok(Nil)
     True ->
-      gate.check(
-        conn,
-        meta.key_tag,
-        crypto.hash(crypto.Sha256, keys.dnskey_rdata(csk)),
-      )
+      gate.check(conn, meta.key_tag, crypto_kit.sha256(keys.dnskey_rdata(csk)))
       |> result.map_error(fn(e) {
         case e {
           gate.NoRecord(key_tag) -> NoRekorRecord(key_tag)
@@ -427,11 +423,7 @@ fn check_key_and_gate(
   case gated {
     False -> Ok(Nil)
     True ->
-      gate.check(
-        conn,
-        meta.key_tag,
-        crypto.hash(crypto.Sha256, keys.dnskey_rdata(csk)),
-      )
+      gate.check(conn, meta.key_tag, crypto_kit.sha256(keys.dnskey_rdata(csk)))
       |> result.map_error(fn(e) {
         case e {
           gate.NoRecord(key_tag) -> NoRekorRecord(key_tag)

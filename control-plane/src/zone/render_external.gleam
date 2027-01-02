@@ -14,9 +14,9 @@
 //// rendered set is a stable identity: the reconciler's cheap "already in
 //// sync" answer, computed with no provider round-trip.
 
+import crypto_kit
 import dns/name
 import dns/rdata
-import gleam/crypto
 import gleam/list
 import gleam/order
 import gleam/result
@@ -145,7 +145,7 @@ pub fn desired_hash(records: List(Record)) -> BitArray {
     <> "\n"
   })
   |> string.join("")
-  |> fn(text) { crypto.hash(crypto.Sha256, <<text:utf8>>) }
+  |> fn(text) { crypto_kit.sha256(<<text:utf8>>) }
 }
 
 fn sort(records: List(Record)) -> List(Record) {

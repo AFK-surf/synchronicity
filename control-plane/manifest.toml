@@ -7,6 +7,7 @@
 # You should check this file into your source control repository.
 
 packages = [
+  { name = "crypto_kit", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], source = "git", repo = "https://github.com/AFK-surf/gleam-libs.git", commit = "163be70bd4c051f14dbec717795d993ef35d073c", path = "packages/crypto_kit" },
   { name = "directories", version = "1.2.0", build_tools = ["gleam"], requirements = ["envoy", "gleam_stdlib", "platform", "simplifile"], otp_app = "directories", source = "hex", outer_checksum = "D13090CFCDF6759B87217E8DDD73A75903A700148A82C1D33799F333E249BF9E" },
   { name = "envoy", version = "1.2.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "envoy", source = "hex", outer_checksum = "9C6FBB6BFA02A52798BEEC5977A738CAD6E4A057F4B67FD0C8061AD2502C191A" },
   { name = "exception", version = "2.1.1", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "exception", source = "hex", outer_checksum = "6BDEA95248093599391C3B5DF1835C5C6A86C353C2F99CE539B450E3432FE117" },
@@ -31,10 +32,12 @@ packages = [
   { name = "ranch", version = "2.2.1", build_tools = ["make", "rebar3"], requirements = [], otp_app = "ranch", source = "hex", outer_checksum = "55F05CCE20EC2DA1D90DE5D5981AFB93DBFC01325FC7E933189AA5C62F037C24" },
   { name = "simplifile", version = "2.7.0", build_tools = ["gleam"], requirements = ["filepath", "gleam_stdlib"], otp_app = "simplifile", source = "hex", outer_checksum = "A2727627B063E87351934C7F7F008F2D1FDB16F6DE0B8C79F9E46459CFC9C164" },
   { name = "thirtytwo", version = "1.0.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], otp_app = "thirtytwo", source = "hex", outer_checksum = "AB56E6C649BF73E6102F7DFCB5B24556CD77E87EA4DAA8E83D2BAACBE064FFC5" },
+  { name = "utc_time", version = "0.1.0", build_tools = ["gleam"], requirements = ["gleam_stdlib"], source = "git", repo = "https://github.com/AFK-surf/gleam-libs.git", commit = "163be70bd4c051f14dbec717795d993ef35d073c", path = "packages/utc_time" },
   { name = "wisp", version = "2.2.2", build_tools = ["gleam"], requirements = ["directories", "exception", "filepath", "gleam_crypto", "gleam_erlang", "gleam_http", "gleam_json", "gleam_stdlib", "houdini", "logging", "marceau", "mist", "simplifile"], otp_app = "wisp", source = "hex", outer_checksum = "5FF5F1E288C3437252ABB93D8F9CF42FF652CE7AD54480CFE736038DC09C4F22" },
 ]
 
 [requirements]
+crypto_kit = { git = "https://github.com/AFK-surf/gleam-libs.git", ref = "crypto_kit-v0.1.0", path = "packages/crypto_kit" }
 envoy = { version = ">= 1.0.0 and < 2.0.0" }
 exception = { version = ">= 2.0.0 and < 3.0.0" }
 gen_smtp = { version = ">= 1.2.0 and < 2.0.0" }
@@ -50,4 +53,5 @@ glisten = { version = ">= 7.0.0 and < 10.0.0" }
 mist = { version = ">= 4.0.0 and < 7.0.0" }
 simplifile = { version = ">= 2.0.0 and < 3.0.0" }
 thirtytwo = { version = ">= 1.0.0 and < 2.0.0" }
+utc_time = { git = "https://github.com/AFK-surf/gleam-libs.git", ref = "utc_time-v0.1.0", path = "packages/utc_time" }
 wisp = { version = ">= 1.5.0 and < 3.0.0" }

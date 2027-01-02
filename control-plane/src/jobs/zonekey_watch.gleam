@@ -27,12 +27,12 @@
 //// a `/healthz` count, never a crash: clients keep verifying against the
 //// last logged set for as long as it keeps signing.
 
+import crypto_kit
 import dns/name as dns_name
 import dns/rdata
 import dns/wire
 import dnssec/keys
 import gleam/bit_array
-import gleam/crypto
 import gleam/erlang/process.{type Name, type Subject}
 import gleam/int
 import gleam/io
@@ -50,9 +50,7 @@ import rekor/publish as rekor
 import rekor/store as rekor_store
 import store/db
 import store/sqlite.{type Connection}
-
-@external(erlang, "cp_sys_ffi", "now_unix")
-fn now_unix() -> Int
+import utc_time
 
 /// How often the wire is re-read. Not a knob: it is one term of the timing
 /// relation in `zone/render_external.ttl_proof`, and moving it alone would
@@ -132,7 +130,7 @@ fn handle(state: State, msg: Msg) -> actor.Next(State, Msg) {
       Quiet
     }
     Ok(conn) -> {
-      let now = now_unix()
+      let now = utc_time.now_seconds()
       // The log is resolved on every tick rather than captured at boot: this
       // Read at the moment of use rather than at boot, so a deploy carrying
       // a newer trusted root takes effect on the next tick. Failing to
@@ -360,7 +358,7 @@ fn observe_once(
     _ ->
       Ok(
         list.map(rdatas, fn(rd) {
-          #(crypto.hash(crypto.Sha256, rd), keys.key_tag(rd), rd)
+          #(crypto_kit.sha256(rd), keys.key_tag(rd), rd)
         }),
       )
   }

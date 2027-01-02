@@ -3,18 +3,10 @@
 %% RFC 6605 §4) — the conversion lives here, next to the calls that need it.
 -module(cp_crypto_ffi).
 -export([ec_generate/0, ecdsa_sign_raw/2, ecdsa_verify_raw/3,
-         ecdsa_sign_der/2, ecdsa_verify_der/3, ed25519_verify/3,
-         ed25519_verify_safe/3, ecdsa_verify_any_safe/3,
-         ed25519_generate_public/0, self_signed_cert/7, cert_spki_and_san/1, cert_extension/2]).
+         ecdsa_sign_der/2, ecdsa_verify_der/3, ecdsa_verify_any_safe/3,
+         self_signed_cert/7, cert_spki_and_san/1, cert_extension/2]).
 
 -include_lib("public_key/include/public_key.hrl").
-
-%% A fresh Ed25519 public key (32 bytes) — device keys are Ed25519 iroh
-%% NodeIds, and seeded demo/test zones need real curve points because the
-%% synchronicity client rejects undecodable nk= values.
-ed25519_generate_public() ->
-    {Pub, _Priv} = crypto:generate_key(eddsa, ed25519),
-    Pub.
 
 %% -> {Private32, Public64} — the public key without its 0x04 point prefix,
 %% which is exactly the DNSKEY key material.
@@ -47,26 +39,8 @@ ecdsa_verify_der(Msg, Der, Pub64) ->
     crypto:verify(ecdsa, sha256, Msg, Der,
                   [<<4, Pub64/binary>>, prime256v1]).
 
-%% Ed25519 over a raw message — the signature scheme a tiled log's
-%% checkpoints use. EdDSA hashes internally, so the algorithm digest is
-%% `none`.
-ed25519_verify(Msg, Sig, Pub32) ->
-    crypto:verify(eddsa, none, Msg, Sig, [Pub32, ed25519]).
-
-%% The same two verifications, guarded — for TUF metadata (tuf/verify), where
-%% the key material and the signatures both come out of a file a hostile
-%% mirror may have written.
-%%
-%% `crypto:verify/5` answers false for a signature that merely fails, but
-%% *raises* for one it cannot parse at all, and for a public key of the wrong
-%% length. Those are ordinary contents of a file being checked, not faults:
-%% a root that lists one unusable key must fall to a threshold error, not
-%% take the process down. Every other caller in this service hands these
-%% functions material it has already parsed, which is why the unguarded forms
-%% stay as they are.
-ed25519_verify_safe(Msg, Sig, Pub32) ->
-    try ed25519_verify(Msg, Sig, Pub32) catch _:_ -> false end.
-
+%% Checkpoints come from remote logs. An unparseable signature or key
+%% can make crypto:verify/5 raise and must be treated as a refusal.
 %% DER first, since that is what Sigstore's TUF signatures are; the
 %% fixed-width r||s form is the same signature written the other way, and the
 %% client accepts both too.
@@ -139,7 +113,7 @@ self_signed_cert(CommonName, DnsName, Pub64, Priv32, NotBefore, NotAfter,
     %% The serial is derived from the key, not drawn at random: re-running
     %% the ceremony for the same key must produce the same certificate, or
     %% every republish would mint a fresh Merkle leaf for one claim.
-    <<Serial:128, _/binary>> = crypto:hash(sha256, Point),
+    <<Serial:128, _/binary>> = crypto_kit:sha256(Point),
     Extensions =
         [#'Extension'{extnID = ?'id-ce-basicConstraints', critical = true,
                       extnValue = #'BasicConstraints'{cA = false}},

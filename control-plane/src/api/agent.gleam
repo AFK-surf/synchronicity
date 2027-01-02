@@ -18,8 +18,8 @@
 //// which is where the read-only property lives.
 
 import api/middleware.{now_unix}
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode.{type Decoder}
 import gleam/erlang/process.{type Name, type Subject}
 import gleam/http/request.{type Request as HttpRequest}
@@ -36,12 +36,8 @@ import mist
 import store/pool.{type Pool}
 import store/sqlite.{type Connection, Int as VInt, Text}
 import thirtytwo
+import utc_time
 import util/id
-
-/// Whether an Ed25519 signature verifies, guarded so malformed key material
-/// answers `False` rather than raising.
-@external(erlang, "cp_crypto_ffi", "ed25519_verify_safe")
-fn ed25519_verify(message: BitArray, signature: BitArray, key: BitArray) -> Bool
 
 @external(erlang, "erlang", "unique_integer")
 fn unique_slot_id() -> Int
@@ -434,10 +430,7 @@ fn handle_registry(state: Registry, message: Msg) -> actor.Next(Registry, Msg) {
     Mint(reply) -> {
       // Hex, because the proof covers the 32 raw bytes and both ends have to
       // agree on how they were written down.
-      let nonce =
-        crypto.strong_random_bytes(32)
-        |> bit_array.base16_encode
-        |> string.lowercase
+      let assert Ok(nonce) = crypto_kit.random_hex(32)
       process.send(reply, nonce)
       // Sweep the expired, then cap. The list is capped on every insert, so
       // `live` only ever scans at most `nonce_cap` entries — the flood cannot
@@ -782,19 +775,18 @@ fn fanout(
   question: Question,
   budget: Int,
 ) -> List(#(Session, Result(Answer, Refusal))) {
-  let deadline = monotonic_ms() + budget
+  // A wall-clock step must not move the deadline.
+  let deadline = utc_time.monotonic_ms() + budget
   let pending =
     list.map(sessions, fn(session) { #(session, dispatch(session, question)) })
   list.map(pending, fn(entry) {
     let #(session, reply) = entry
-    #(session, collect(session, question, reply, deadline - monotonic_ms()))
+    #(
+      session,
+      collect(session, question, reply, deadline - utc_time.monotonic_ms()),
+    )
   })
 }
-
-/// Milliseconds from a monotonic source. Monotonic rather than wall-clock on
-/// purpose: a deadline a clock step could move is not a deadline.
-@external(erlang, "cp_sys_ffi", "monotonic_ms")
-fn monotonic_ms() -> Int
 
 fn outdated(session: Session, question: Question) -> String {
   "this daemon speaks tunnel v"
@@ -1077,7 +1069,7 @@ fn verified(
   key_z32: String,
 ) -> Result(Session, Refusal) {
   use signature <- result.try(
-    bit_array.base16_decode(string.uppercase(signature_hex))
+    crypto_kit.hex_decode(signature_hex)
     |> result.replace_error(Refusal("invalid", "the signature is not hex")),
   )
   use key <- result.try(
@@ -1085,14 +1077,17 @@ fn verified(
     |> result.replace_error(Refusal("invalid", "the key is not z-base-32")),
   )
   use nonce_bytes <- result.try(
-    bit_array.base16_decode(string.uppercase(nonce))
+    crypto_kit.hex_decode(nonce)
     |> result.replace_error(Refusal("internal", "the challenge is unusable")),
   )
   let covered = signing_input(attach.attach_url, nonce_bytes)
-  use Nil <- result.try(case ed25519_verify(covered, signature, key) {
-    True -> Ok(Nil)
-    False -> Error(Refusal("unauthorized", "the attach proof does not verify"))
-  })
+  use Nil <- result.try(
+    case crypto_kit.ed25519_verify_strict(key, covered, signature) {
+      True -> Ok(Nil)
+      False ->
+        Error(Refusal("unauthorized", "the attach proof does not verify"))
+    },
+  )
   case
     pool.with_connection(attach.pool, fn(conn) {
       lookup(conn, inbox, claim, key_z32)

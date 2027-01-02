@@ -58,11 +58,9 @@ import rekor/gate
 import rekor/store as rekor_store
 import store/db
 import store/sqlite.{type Connection}
+import utc_time
 import zone/model
 import zone/render_external
-
-@external(erlang, "cp_sys_ffi", "now_unix")
-fn now_unix() -> Int
 
 /// The repair sweep. Short enough that drift — a record edited by hand at
 /// the provider, a change lost to a failed apply — is corrected in minutes,
@@ -221,7 +219,7 @@ pub fn run_once(
   case db.open_primary(db_path) {
     Error(_) -> io.println_error("provider-sync: database unavailable")
     Ok(conn) -> {
-      run_once_with(conn, prov, provider_name, zone_id, now_unix())
+      run_once_with(conn, prov, provider_name, zone_id, utc_time.now_seconds())
       sqlite.close(conn)
     }
   }
