@@ -133,3 +133,12 @@ pub fn any_configured_test() {
   assert oidc.any_configured(conn) == True
   sqlite.close(conn)
 }
+
+pub fn id_token_payload_accepts_url_padding_test() {
+  let payload = "{\"iss\":\"i\",\"aud\":\"a\",\"sub\":\"s\",\"exp\":42}"
+  let padded = bit_array.base64_url_encode(<<payload:utf8>>, True)
+  assert string.ends_with(padded, "=")
+  let assert Ok(claims) = oauth.decode_id_token("e30." <> padded <> ".sig")
+  assert claims.sub == "s"
+  assert oauth.decode_id_token("e30.*.sig") == Error("bad id_token encoding")
+}

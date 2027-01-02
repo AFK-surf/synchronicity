@@ -71,7 +71,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: vmactions/openbsd-vm@v1
         with:
-          release: "7.9"
+          # 8.0 ships Gleam 1.18.1 with Git subdirectory support.
+          release: "8.0"
           usesh: true
           # Everything from ports lands under /usr/local (hence the
           # -I/-L via environment, which the Makefile appends to).
@@ -80,7 +81,7 @@ jobs:
           # keeps erl/escript on that major (the exact patch pin in
           # .tool-versions is a Linux-CI concern; here the point is the
           # OS).
-          prepare: pkg_add gmake sqlite3 erlang%28 gleam
+          prepare: pkg_add gmake sqlite3 erlang%28 gleam git
           run: |
             set -e
             export PATH="/usr/local/lib/erlang28/bin:$PATH"

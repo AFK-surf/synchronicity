@@ -3,6 +3,7 @@
 //// device laptop mid-rotation) that zone, API and DNS tests all read.
 //// One copy here, so the demo shape cannot drift between suites.
 
+import crypto_kit
 import dns/name.{type Name}
 import dnssec/keys.{type Csk}
 import envoy
@@ -12,6 +13,7 @@ import store/db
 import store/migrate
 import store/sqlite.{type Connection}
 import thirtytwo
+import utc_time
 import zone/publish
 
 /// Runs `body` with the publish gate armed, and disarms it afterwards —
@@ -36,15 +38,13 @@ pub fn gate_disarmed() -> Nil {
 @external(erlang, "test_ffi", "tmp_db")
 pub fn tmp_db() -> String
 
-@external(erlang, "cp_sys_ffi", "now_unix")
-pub fn now_unix() -> Int
-
-@external(erlang, "cp_crypto_ffi", "ed25519_generate_public")
-fn ed25519_generate_public() -> BitArray
+pub fn now_unix() -> Int {
+  utc_time.now_seconds()
+}
 
 /// A fresh z-base-32 device key.
 pub fn nk() -> String {
-  thirtytwo.z_base_32_encode(ed25519_generate_public())
+  thirtytwo.z_base_32_encode(crypto_kit.ed25519_generate_key().0)
 }
 
 /// A migrated read-write connection on a fresh temp database.

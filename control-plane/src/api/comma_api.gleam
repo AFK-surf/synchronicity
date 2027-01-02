@@ -42,6 +42,7 @@ import auth/api_key
 import auth/principal
 import cloud/dataplane
 import config.{type CommaProvisioning}
+import crypto_kit
 import dns/name
 import gleam/dynamic/decode
 import gleam/json.{type Json}
@@ -330,7 +331,9 @@ fn authorized(
     Bearer(token) -> {
       let presented = id.hash_token(token)
       let matches =
-        list.filter(environments, fn(e) { id.hash_token(e.secret) == presented })
+        list.filter(environments, fn(e) {
+          crypto_kit.ct_equal(id.hash_token(e.secret), presented)
+        })
       case matches {
         [environment] -> next(environment)
         _ -> unauthorized()

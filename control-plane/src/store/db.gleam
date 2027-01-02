@@ -47,12 +47,14 @@ fn pragmas(conn: Connection, sql: String) -> Result(Nil, Error) {
 /// The primary's per-checkout pragmas (WAL is set at boot and sticky in
 /// the file; foreign keys and busy timeout are per-connection and must be
 /// re-applied after every pool reset).
-pub const primary_pragmas = "PRAGMA busy_timeout=5000;
+pub const primary_pragmas =
+  "PRAGMA busy_timeout=5000;
    PRAGMA foreign_keys=ON;
    PRAGMA synchronous=NORMAL;"
 
 /// Read-only serving pragmas.
-pub const read_pragmas = "PRAGMA busy_timeout=5000;
+pub const read_pragmas =
+  "PRAGMA busy_timeout=5000;
    PRAGMA query_only=ON;"
 
 /// An unsupervised read-write pool — tests and one-shot tools only.

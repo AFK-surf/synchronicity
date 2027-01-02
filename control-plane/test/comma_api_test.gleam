@@ -230,7 +230,8 @@ pub fn provision_is_idempotent_test() {
 }
 
 /// The Workspace map as V12 made it and V15 left it, rows kept.
-const v15_workspace_map = "
+const v15_workspace_map =
+  "
 CREATE TABLE cue_workspace_orgs (
   cue_workspace_id TEXT PRIMARY KEY,
   org_id           TEXT NOT NULL UNIQUE REFERENCES orgs(id),

@@ -17,12 +17,12 @@
 # publishes, which trails asdf's by a release or two; bump both together
 # when it catches up.
 ARG ERLANG_VERSION=27.3.4.15
-ARG GLEAM_VERSION=1.18.1
+ARG GLEAM_VERSION=1.19.2
 ARG NODE_VERSION=22
 # gleam-lang/gleam's published .sha256 for each release tarball. Bump
 # them with GLEAM_VERSION — a mismatch fails the build.
-ARG GLEAM_SHA256_X86_64=4955a38c2e8c99457458e2471472ccd5ee3c45bd7637a315ce33bccf0dd75d9e
-ARG GLEAM_SHA256_AARCH64=ea08a64846677f36da7f2e9163c4393dd9a9dee814d13a8fb28fbe7dcbf32f6d
+ARG GLEAM_SHA256_X86_64=2ba2afb66ca9f6dcc01a4a6e9169b6942963bad6483bec9571ddc078cfe6f41f
+ARG GLEAM_SHA256_AARCH64=d1d1a9d53f6b317c0563a4806873c8ccace54291ead023373728af379402d4f1
 
 # --- the dashboard SPA -------------------------------------------------
 #
@@ -50,7 +50,7 @@ ARG BUILDARCH
 
 RUN set -eux; \
     apt-get update; \
-    apt-get install -y --no-install-recommends curl ca-certificates; \
+    apt-get install -y --no-install-recommends curl ca-certificates git; \
     rm -rf /var/lib/apt/lists/*; \
     case "$BUILDARCH" in \
       amd64) gleam_arch=x86_64;  gleam_sha="$GLEAM_SHA256_X86_64" ;; \

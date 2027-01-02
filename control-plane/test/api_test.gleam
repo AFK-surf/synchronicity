@@ -37,6 +37,7 @@ import store/db
 import store/migrate
 import store/pool
 import store/sqlite
+import utc_time
 import util/id
 import wisp
 import wisp/simulate
@@ -4979,9 +4980,6 @@ fn echo_gateway(
   }
 }
 
-@external(erlang, "cp_sys_ffi", "monotonic_ms")
-fn monotonic_ms() -> Int
-
 fn stale_session_and_fresh_key(h: Harness) -> String {
   let r_org =
     call_json(
@@ -5078,10 +5076,10 @@ pub fn reads_succeed_while_write_pool_is_exhausted_and_holding_write_lock_test()
     })
   let assert Ok(release2) = process.receive(locked2, 5000)
 
-  let t0 = monotonic_ms()
+  let t0 = utc_time.monotonic_ms()
   assert call(h2, keyed(key2, Get, "/api/orgs/acme")).status == 200
   assert call(h2, authed(h2, Get, "/api/orgs/acme")).status == 200
-  let elapsed_ms = monotonic_ms() - t0
+  let elapsed_ms = utc_time.monotonic_ms() - t0
   assert elapsed_ms < 1000
 
   // While worker 1 still holds BEGIN IMMEDIATE, a normal with_connection must

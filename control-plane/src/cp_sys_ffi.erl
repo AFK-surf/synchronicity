@@ -1,7 +1,5 @@
-%% Thin FFI for the two system facilities gleam_erlang does not expose:
-%% wall-clock time and the program's arguments.
 -module(cp_sys_ffi).
--export([now_unix/0, monotonic_ms/0, mailbox_len/0, unique_id/0, send_named/3,
+-export([mailbox_len/0, unique_id/0, send_named/3,
          argv/0, priv_dir/1]).
 
 priv_dir(Sub) ->
@@ -15,15 +13,6 @@ priv_dir(Sub) ->
                 false -> {error, nil}
             end
     end.
-
-now_unix() ->
-    erlang:system_time(second).
-
-%% Milliseconds from a monotonic source, for bounding how long a walk may
-%% run. Monotonic rather than wall-clock on purpose: a deadline that a clock
-%% step could move is not a deadline.
-monotonic_ms() ->
-    erlang:monotonic_time(millisecond).
 
 %% How many messages are sitting unread in the calling process's mailbox.
 %%

@@ -3,8 +3,8 @@
 //// (gleam_httpc verifies certificates by default — that verification is
 //// load-bearing for the ID-token trust model, see auth/oidc).
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode
 import gleam/http
 import gleam/http/request
@@ -17,6 +17,7 @@ import gleam/result
 import gleam/string
 import gleam/uri
 import store/sqlite.{type Connection, Blob, Int as VInt, Null, Text}
+import util/base64url
 import util/id
 
 pub type Provider {
@@ -74,10 +75,7 @@ pub fn start(
   let state = id.secret()
   let verifier = id.secret() <> id.secret()
   let challenge =
-    bit_array.base64_url_encode(
-      crypto.hash(crypto.Sha256, <<verifier:utf8>>),
-      False,
-    )
+    crypto_kit.base64url_encode(crypto_kit.sha256(<<verifier:utf8>>))
   let nonce = id.secret()
   let session_hash_value = case binding_token_hash {
     None -> Null
@@ -250,7 +248,8 @@ pub fn decode_id_token(id_token: String) -> Result(Claims, String) {
   case string.split(id_token, ".") {
     [_header, payload, ..] -> {
       use bytes <- result.try(
-        base64url(payload) |> result.replace_error("bad id_token encoding"),
+        base64url.decode(payload)
+        |> result.replace_error("bad id_token encoding"),
       )
       use text <- result.try(
         bit_array.to_string(bytes) |> result.replace_error("bad id_token utf8"),
@@ -298,12 +297,6 @@ pub fn decode_id_token(id_token: String) -> Result(Claims, String) {
   }
 }
 
-fn base64url(text: String) -> Result(BitArray, Nil) {
-  bit_array.base64_url_decode(text)
-  |> result.lazy_or(fn() { bit_array.base64_url_decode(text <> "=") })
-  |> result.lazy_or(fn() { bit_array.base64_url_decode(text <> "==") })
-}
-
 /// Shared claim validation: issuer, audience, expiry, nonce.
 pub fn validate_claims(
   claims: Claims,
@@ -324,8 +317,10 @@ pub fn validate_claims(
     True -> Ok(Nil)
     False -> Error("id_token expired")
   })
-  case claims.nonce {
-    Some(nonce) if nonce == expected_nonce -> Ok(Nil)
-    _ -> Error("id_token nonce mismatch")
+  let mismatch = "id_token nonce mismatch"
+  use nonce <- result.try(option.to_result(claims.nonce, mismatch))
+  case crypto_kit.ct_equal_string(nonce, expected_nonce) {
+    True -> Ok(Nil)
+    False -> Error(mismatch)
   }
 }

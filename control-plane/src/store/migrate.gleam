@@ -74,7 +74,8 @@ fn migrations() -> List(String) {
 ///    resigns run in O(1) / O(d log R) instead of scanning the presigned table.
 /// 2. Reverse covering index `network_devices(device_id, network_id)` so
 ///    device-level mutations resolve all affected networks in O(log N).
-const v18 = "
+const v18 =
+  "
 CREATE INDEX IF NOT EXISTS presigned_by_expiry ON presigned_rrsets (sig_expires_at);
 CREATE INDEX IF NOT EXISTS network_devices_by_device ON network_devices (device_id, network_id);
 "
@@ -83,7 +84,8 @@ CREATE INDEX IF NOT EXISTS network_devices_by_device ON network_devices (device_
 /// serves several Comma environments, each with its own provisioning secret,
 /// and a secret may reach only the orgs its own environment provisioned. The
 /// default environment is `''`; every mapping made before V17 belongs to it.
-const v17 = "
+const v17 =
+  "
 CREATE TABLE comma_workspace_orgs_v17 (
   environment        TEXT NOT NULL,
   comma_workspace_id TEXT NOT NULL,
@@ -101,7 +103,8 @@ ALTER TABLE comma_workspace_orgs_v17 RENAME TO comma_workspace_orgs;
 
 /// V16: the integration was renamed to Comma; its Workspace map follows.
 /// Only the names change: rows, keys and the foreign keys stay as V12 made them.
-const v16 = "
+const v16 =
+  "
 ALTER TABLE cue_workspace_orgs RENAME TO comma_workspace_orgs;
 ALTER TABLE comma_workspace_orgs RENAME COLUMN cue_workspace_id TO comma_workspace_id;
 "
@@ -184,7 +187,8 @@ ALTER TABLE comma_workspace_orgs RENAME COLUMN cue_workspace_id TO comma_workspa
 /// service to be compatible with, and paying for one in nullable columns and
 /// refusal arms would mean carrying the shape of a deployment that does not
 /// exist for as long as the schema does.
-const v14 = "
+const v14 =
+  "
 CREATE TABLE data_planes (
   id         TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 64),
   created_at INTEGER NOT NULL
@@ -226,7 +230,8 @@ ALTER TABLE network_hosting_status RENAME COLUMN shard TO dp_id;
 /// idempotent: a repeat, a retry, or a concurrent call for the same Workspace
 /// converges on the one org. Kept out of `orgs` so the integration adds no
 /// column to a table the whole product writes with positional inserts.
-const v12 = "
+const v12 =
+  "
 CREATE TABLE cue_workspace_orgs (
   cue_workspace_id TEXT PRIMARY KEY,
   org_id           TEXT NOT NULL UNIQUE REFERENCES orgs(id),
@@ -245,7 +250,8 @@ CREATE TABLE cue_workspace_orgs (
 /// victim must not complete in the victim's browser, with or without a
 /// session on either side. The hash is SHA-256 of the token, never the token
 /// itself.
-const v11 = "
+const v11 =
+  "
 ALTER TABLE oauth_states ADD COLUMN binding_token_hash BLOB;
 "
 
@@ -287,7 +293,8 @@ ALTER TABLE oauth_states ADD COLUMN binding_token_hash BLOB;
 /// sessions, invites and magic links already store. `prefix` is the leading
 /// characters in clear, which is what lets a list say which key a leaked
 /// token belongs to without holding enough to be one.
-const v10 = "
+const v10 =
+  "
 CREATE TABLE api_keys (
   id           TEXT PRIMARY KEY,
   org_id       TEXT NOT NULL REFERENCES orgs(id),
@@ -315,7 +322,8 @@ CREATE INDEX api_keys_by_network ON api_keys (network_id);
 /// enablement is enforced at the attach endpoint and on every browse call,
 /// where a change takes effect at once instead of a TTL later, and where it
 /// never reaches public DNS.
-const v9 = "
+const v9 =
+  "
 ALTER TABLE networks ADD COLUMN browse_enabled INTEGER NOT NULL DEFAULT 0;
 "
 
@@ -329,7 +337,8 @@ ALTER TABLE networks ADD COLUMN browse_enabled INTEGER NOT NULL DEFAULT 0;
 /// Dropping the table rather than leaving it: a table nothing reads is a
 /// question every future reader has to answer, and the answer would be
 /// "material from a mechanism that was removed".
-const v8 = "
+const v8 =
+  "
 DROP TABLE IF EXISTS tuf_material;
 "
 
@@ -341,7 +350,8 @@ DROP TABLE IF EXISTS tuf_material;
 /// reads those two columns. A rebuild rather than `DROP COLUMN`: the table
 /// is one row, and this way the schema a fresh database gets is the schema a
 /// migrated one gets, on every SQLite the deployment might be running.
-const v5 = "
+const v5 =
+  "
 CREATE TABLE tuf_material_v5 (
   id                INTEGER PRIMARY KEY CHECK (id = 1),
   source            TEXT    NOT NULL,
@@ -380,7 +390,8 @@ ALTER TABLE tuf_material_v5 RENAME TO tuf_material;
 /// logged claim. Keyed by the SHA-256 of the DNSKEY rdata, the digest every
 /// other part of this design names keys by; the rdata itself is stored so a
 /// re-log can claim the exact observed bytes.
-const v4 = "
+const v4 =
+  "
 CREATE TABLE provider_sync_state (
   id                 INTEGER PRIMARY KEY CHECK (id = 1),
   provider           TEXT    NOT NULL CHECK (provider IN ('cloudflare','bunny','log-only')),
@@ -433,7 +444,8 @@ CREATE TABLE observed_zone_keys (
 /// timestamp expiry the hourly job watches. The versions are what let a
 /// refetch refuse a regression; the `trusted_root` is what names the log
 /// shard this service submits to. (V5 drops `root_json`/`root_count`.)
-const v3 = "
+const v3 =
+  "
 CREATE TABLE rekor_records (
   keyset_sha256      BLOB    NOT NULL CHECK (length(keyset_sha256) = 32),
   apex               TEXT    NOT NULL,
@@ -486,7 +498,8 @@ CREATE TABLE tuf_material (
 /// by sort_key (every owner carries its NSEC RRset in presigned_rrsets).
 /// Publish rewrites every presigned row, so the empty default only exists
 /// until the boot republish.
-const v2 = "
+const v2 =
+  "
 ALTER TABLE presigned_rrsets ADD COLUMN sort_key BLOB NOT NULL DEFAULT x'';
 CREATE INDEX presigned_by_sort_key ON presigned_rrsets (sort_key, rtype);
 DROP TABLE nsec_chain;
@@ -505,7 +518,8 @@ DROP TABLE nsec_chain;
 /// leading/trailing hyphen); device labels only need the id= grammar
 /// [a-z0-9-]{1,63}. CHECKs here are defensive floors — the application
 /// validates strictly before insert.
-const v1 = "
+const v1 =
+  "
 CREATE TABLE users (
   id         TEXT PRIMARY KEY,
   email      TEXT NOT NULL UNIQUE,
@@ -723,7 +737,8 @@ CREATE TABLE audit_log (
 /// it, and `zone-key promote` moves it into `dnskey_public` once both are
 /// true. Empty means no rollover in flight, which is every zone until
 /// somebody starts one.
-const v6 = "
+const v6 =
+  "
 ALTER TABLE zone_meta
   ADD COLUMN dnskey_incoming BLOB NOT NULL DEFAULT x''
   CHECK (length(dnskey_incoming) IN (64, 0));
@@ -736,7 +751,8 @@ ALTER TABLE zone_meta
 /// `last_failures` is the rendered list for an operator and `last_partial_at`
 /// records when the partial apply happened. Desired state remains a pure
 /// function of the product tables; the next sweep recomputes the diff.
-const v7 = "
+const v7 =
+  "
 ALTER TABLE provider_sync_state ADD COLUMN last_failures TEXT;
 ALTER TABLE provider_sync_state ADD COLUMN last_partial_at INTEGER;
 "
@@ -818,7 +834,8 @@ ALTER TABLE provider_sync_state ADD COLUMN last_partial_at INTEGER;
 /// `created_at` is 0 rather than a clock reading: the row is schema, not
 /// history, and a migration that produces byte-identical databases on every
 /// replay is worth more than a timestamp nobody will read.
-const v13 = "
+const v13 =
+  "
 ALTER TABLE networks ADD COLUMN cloud_hosted INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX networks_cloud_hosted ON networks (cloud_hosted)
   WHERE cloud_hosted = 1;
@@ -857,7 +874,8 @@ INSERT INTO users (id, email, name, created_at)
 "
 
 /// Add an immutable, org-scoped managed-data key kind; preserve existing keys.
-const v15 = "
+const v15 =
+  "
 ALTER TABLE api_keys RENAME TO old_api_keys;
 DROP INDEX api_keys_by_org;
 DROP INDEX api_keys_by_network;

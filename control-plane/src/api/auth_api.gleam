@@ -12,6 +12,7 @@ import auth/oidc
 import auth/principal.{type Principal}
 import auth/session
 import config.{type CommaProvisioning}
+import crypto_kit
 import email/mailer.{type Mailer}
 import gleam/dynamic/decode
 import gleam/json
@@ -286,7 +287,8 @@ fn conclude(
               case session.get(conn, token, now_unix()) {
                 Ok(live) -> {
                   let same_session =
-                    live.user_id == user_id && id.hash_token(token) == expected
+                    live.user_id == user_id
+                    && crypto_kit.ct_equal(id.hash_token(token), expected)
                   case same_session {
                     True ->
                       case
@@ -371,7 +373,7 @@ fn flow_browser_matches(req: Request, flow_binding: Option(BitArray)) -> Bool {
   case flow_binding {
     option.Some(expected) ->
       case current_binding_hash(req) {
-        option.Some(got) -> got == expected
+        option.Some(got) -> crypto_kit.ct_equal(got, expected)
         None -> False
       }
     // Every flow this build starts stores a binding; a row without one is a

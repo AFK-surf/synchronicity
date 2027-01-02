@@ -26,7 +26,7 @@ import api/agent
 import api/middleware.{now_unix}
 import auth/dataplane_key
 import auth/principal
-import gleam/bit_array
+import crypto_kit
 import gleam/bytes_tree
 import gleam/dict.{type Dict}
 import gleam/dynamic/decode.{type Decoder}
@@ -46,9 +46,6 @@ import store/pool.{type Pool}
 import store/sqlite.{type Connection, Int as VInt, Text}
 import thirtytwo
 import util/id
-
-@external(erlang, "cp_crypto_ffi", "ed25519_verify_safe")
-fn ed25519_verify(message: BitArray, signature: BitArray, key: BitArray) -> Bool
 
 @external(erlang, "erlang", "unique_integer")
 fn unique_slot_id() -> Int
@@ -836,7 +833,7 @@ fn verified(
   key_z32: String,
 ) -> Result(Session, #(String, String)) {
   use signature <- result.try(
-    bit_array.base16_decode(string.uppercase(signature_hex))
+    crypto_kit.hex_decode(signature_hex)
     |> result.replace_error(#("invalid", "the signature is not hex")),
   )
   use key <- result.try(
@@ -844,14 +841,16 @@ fn verified(
     |> result.replace_error(#("invalid", "the key is not z-base-32")),
   )
   use nonce_bytes <- result.try(
-    bit_array.base16_decode(string.uppercase(nonce))
+    crypto_kit.hex_decode(nonce)
     |> result.replace_error(#("internal", "the challenge is unusable")),
   )
   let covered = signing_input(attach.attach_url, nonce_bytes)
-  use Nil <- result.try(case ed25519_verify(covered, signature, key) {
-    True -> Ok(Nil)
-    False -> Error(#("unauthorized", "the attach proof does not verify"))
-  })
+  use Nil <- result.try(
+    case crypto_kit.ed25519_verify_strict(key, covered, signature) {
+      True -> Ok(Nil)
+      False -> Error(#("unauthorized", "the attach proof does not verify"))
+    },
+  )
   case
     pool.with_connection(attach.pool, fn(conn) {
       lookup(conn, dp, inbox, claim, key_z32, now_unix())

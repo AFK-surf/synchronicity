@@ -5,8 +5,8 @@
 import auth/api_key
 import auth/dataplane_key
 import auth/principal.{type Principal, Cookie, Principal}
-
 import auth/session
+import crypto_kit
 import gleam/http.{Get, Head, Options}
 import gleam/json
 import gleam/list
@@ -14,10 +14,19 @@ import gleam/option.{type Option, None, Some}
 import gleam/string
 import store/pool
 import store/sqlite.{type Connection}
+import utc_time
 import wisp.{type Request, type Response}
 
-@external(erlang, "cp_sys_ffi", "now_unix")
-pub fn now_unix() -> Int
+pub fn now_unix() -> Int {
+  utc_time.now_seconds()
+}
+
+pub fn valid_csrf(header: Result(String, Nil), expected: String) -> Bool {
+  case header {
+    Ok(value) -> crypto_kit.ct_equal_string(value, expected)
+    Error(_) -> False
+  }
+}
 
 pub fn error_json(status: Int, code: String, message: String) -> Response {
   json.object([
@@ -128,10 +137,12 @@ pub fn check_principal_read(
                 Get | Head | Options ->
                   Ok(#(Principal(live.user_id, Cookie(live.csrf)), touch))
                 _ ->
-                  case list.key_find(req.headers, "x-csrf") {
-                    Ok(header) if header == live.csrf ->
+                  case
+                    valid_csrf(list.key_find(req.headers, "x-csrf"), live.csrf)
+                  {
+                    True ->
                       Ok(#(Principal(live.user_id, Cookie(live.csrf)), touch))
-                    _ ->
+                    False ->
                       Error(error_json(
                         403,
                         "csrf",
@@ -154,7 +165,8 @@ pub fn check_principal_read(
 /// should not explain itself two ways depending on which route heard it.
 pub const bad_key_message = "unknown, expired or revoked API key"
 
-pub const foreign_credential_message = "the Authorization header is not a synchronicity API key: send `Authorization: Bearer synch_…`, or omit the header to use a session cookie"
+pub const foreign_credential_message =
+  "the Authorization header is not a synchronicity API key: send `Authorization: Bearer synch_…`, or omit the header to use a session cookie"
 
 fn bad_key() -> Response {
   error_json(401, "unauthenticated", bad_key_message)

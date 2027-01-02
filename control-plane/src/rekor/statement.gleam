@@ -16,10 +16,10 @@
 //// (crates/synch-net/src/rekor.rs) re-derives nothing and compares
 //// everything.
 
+import crypto_kit
 import dns/name.{type Name}
 import dnssec/keys.{type Csk}
 import gleam/bit_array
-import gleam/crypto
 import gleam/int
 import gleam/list
 import gleam/order
@@ -87,9 +87,7 @@ fn statement_key(rdata: BitArray) -> StatementKey {
     key_tag: keys.key_tag(rdata),
     algorithm: algorithm,
     flags: flags,
-    sha256: string.lowercase(
-      bit_array.base16_encode(crypto.hash(crypto.Sha256, rdata)),
-    ),
+    sha256: crypto_kit.sha256_hex(rdata),
   )
 }
 
@@ -99,7 +97,7 @@ fn statement_key(rdata: BitArray) -> StatementKey {
 pub fn keyset_sha256(statement: Statement) -> BitArray {
   let joined =
     statement.keys |> list.map(fn(key) { key.sha256 }) |> string.join("")
-  crypto.hash(crypto.Sha256, <<joined:utf8>>)
+  crypto_kit.sha256(<<joined:utf8>>)
 }
 
 /// The canonical Statement bytes.

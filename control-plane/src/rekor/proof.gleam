@@ -37,8 +37,8 @@
 //// version byte is a malformed record and a `publicKey` verifier is a
 //// refusal.
 
+import crypto_kit
 import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode
 import gleam/int
 import gleam/json
@@ -187,12 +187,12 @@ pub const max_parts = 16
 pub fn to_txt(proof: Proof) -> Result(List(String), String) {
   use encoded <- result.try(encode(proof))
   let group =
-    crypto.hash(crypto.Sha256, encoded)
+    crypto_kit.sha256(encoded)
     |> bit_array.slice(0, 4)
-    |> result.map(fn(b) { string.lowercase(bit_array.base16_encode(b)) })
+    |> result.map(crypto_kit.hex_encode)
     |> result.unwrap("00000000")
   let chunks =
-    bit_array.base64_url_encode(encoded, False)
+    crypto_kit.base64url_encode(encoded)
     |> split_every(txt_chunk_chars, [])
   let total = list.length(chunks)
   case total > max_parts {
@@ -367,12 +367,12 @@ pub fn parse_body(
 
 /// The RFC 6962 leaf hash of an entry body.
 pub fn leaf_hash(entry: BitArray) -> BitArray {
-  crypto.hash(crypto.Sha256, bit_array.concat([<<0>>, entry]))
+  crypto_kit.sha256(bit_array.concat([<<0>>, entry]))
 }
 
 /// An RFC 6962 interior node hash.
 pub fn node_hash(left: BitArray, right: BitArray) -> BitArray {
-  crypto.hash(crypto.Sha256, bit_array.concat([<<1>>, left, right]))
+  crypto_kit.sha256(bit_array.concat([<<1>>, left, right]))
 }
 
 /// Walks an audit path from a leaf to a root (RFC 6962 §2.1.1). The leaf's
@@ -535,13 +535,6 @@ fn ecdsa_verify_any(
   public: BitArray,
 ) -> Bool
 
-@external(erlang, "cp_crypto_ffi", "ed25519_verify_safe")
-fn ed25519_verify(
-  message: BitArray,
-  signature: BitArray,
-  public: BitArray,
-) -> Bool
-
 /// Verifies that the pinned log key signed this checkpoint.
 ///
 /// The algorithm follows the key, never the endpoint: a 64-byte point is an
@@ -562,7 +555,7 @@ fn ed25519_verify(
 /// (`crates/synch-net/src/rekor.rs`, `LogKey::verify`), and either encoding of
 /// a valid signature is a valid signature by that key.
 ///
-/// The verifiers are the `_safe` forms because a checkpoint is remote input:
+/// Both verifiers guard against malformed input from remote checkpoints:
 /// `crypto:verify/5` raises rather than answering `false` for a signature it
 /// cannot parse, and an unparseable signature line is a refusal, not a fault.
 ///
@@ -605,7 +598,11 @@ pub fn verify_checkpoint(
             64 -> ecdsa_verify_any(checkpoint.signed, signature, log_public)
             32 ->
               note_hint(checkpoint.origin, log_public) == hint
-              && ed25519_verify(checkpoint.signed, signature, log_public)
+              && crypto_kit.ed25519_verify_strict(
+                log_public,
+                checkpoint.signed,
+                signature,
+              )
             _ -> False
           }
       }
@@ -630,7 +627,7 @@ pub fn verify_checkpoint(
 /// for why the P-256 arm claims nothing.
 fn note_hint(origin: String, public: BitArray) -> BitArray {
   let input = bit_array.concat([<<origin:utf8, 0x0A, 0x01>>, public])
-  case bit_array.slice(crypto.hash(crypto.Sha256, input), 0, 4) {
+  case bit_array.slice(crypto_kit.sha256(input), 0, 4) {
     Ok(hint) -> hint
     // Unreachable: SHA-256 is 32 bytes. A value nothing can equal is the
     // safe answer if it ever were not.
@@ -667,7 +664,7 @@ pub fn p256_spki(point: BitArray) -> BitArray {
 /// convention is decided, and `publish` calls it with the *pinned* key rather
 /// than anything the server said.
 pub fn log_id(spki: BitArray) -> BitArray {
-  crypto.hash(crypto.Sha256, spki)
+  crypto_kit.sha256(spki)
 }
 
 /// Reads log key material: PEM `PUBLIC KEY` blocks, or one base64

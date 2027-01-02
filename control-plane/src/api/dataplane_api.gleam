@@ -32,9 +32,8 @@ import api/middleware.{error_json, now_unix}
 import api/reads.{type Reads}
 import auth/dataplane_key
 import auth/principal.{type Principal}
+import crypto_kit
 import dns/name
-import gleam/bit_array
-import gleam/crypto
 import gleam/dynamic/decode
 import gleam/int
 import gleam/json.{type Json}
@@ -335,10 +334,7 @@ fn device_json(hosted: List(List(sqlite.Value)), network_id: String) -> Json {
 /// requires. `sha256-` is only a human-readable algorithm label inside HTTP's
 /// opaque quoted value.
 fn etag(body: String) -> String {
-  let digest =
-    crypto.hash(crypto.Sha256, <<body:utf8>>)
-    |> bit_array.base16_encode
-    |> string.lowercase
+  let digest = crypto_kit.sha256_hex(<<body:utf8>>)
   "\"sha256-" <> digest <> "\""
 }
 

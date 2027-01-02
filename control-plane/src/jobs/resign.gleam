@@ -16,10 +16,8 @@ import gleam/result
 import gleam/string
 import store/db
 import store/sqlite
+import utc_time
 import zone/publish
-
-@external(erlang, "cp_sys_ffi", "now_unix")
-fn now_unix() -> Int
 
 const check_interval_ms = 3_600_000
 
@@ -66,7 +64,7 @@ pub fn run_once(db_path: String, csk: Csk) -> Nil {
   case db.open_primary(db_path) {
     Error(_) -> io.println_error("resign: database unavailable")
     Ok(conn) -> {
-      let now = now_unix()
+      let now = utc_time.now_seconds()
       let due =
         sqlite.query(
           conn,
